@@ -41,12 +41,23 @@ describe('range matching', () => {
     expect(satisfies('0.2.6', '>0.2.5')).toBe(true)
   })
 
-  it('requires an explicit prerelease opt-in', () => {
-    // A release satisfies a prerelease range; a prerelease needs a matching core.
+  it('admits a prerelease of a version the range would accept', () => {
+    // A release satisfies a prerelease range.
     expect(satisfies('0.2.2', '^0.2.2-rc.1')).toBe(true)
-    expect(satisfies('0.2.3-rc.1', '^0.2.2-rc.1')).toBe(false)
+    // npm's same-core opt-in.
     expect(satisfies('0.2.2-rc.2', '^0.2.2-rc.1')).toBe(true)
+    // A later prerelease whose *release* satisfies the range is admitted: DSH
+    // itself ships prerelease runtimes, so a plugin must not become
+    // uninstallable every time the desktop moves to the next release candidate.
+    expect(satisfies('0.2.3-rc.1', '^0.2.2-rc.1')).toBe(true)
+    expect(satisfies('0.2.2-rc.1', '>=0.2.0-rc.1 <0.3.0-0')).toBe(true)
+    // Relaxing the core rule must not relax the bounds.
+    expect(satisfies('0.3.0-rc.1', '>=0.2.0-rc.1 <0.3.0-0')).toBe(false)
     expect(satisfies('1.0.0-rc.1', '>=1.0.0')).toBe(false)
+    // An exact pin still means the release, never its candidate.
+    expect(satisfies('1.0.0-rc.1', '1.0.0')).toBe(false)
+    // A range that opts out of prereleases keeps them out.
+    expect(satisfies('1.1.0-rc.1', '~1.0.0')).toBe(false)
   })
 
   it('treats a malformed range as unsatisfied rather than permissive', () => {

@@ -176,17 +176,21 @@ function compatibilityOf(version: VersionRecord): VersionSummary['compatibility'
  * compatibility filters.
  *
  * A plugin with no approved version cannot satisfy a compatibility filter: it
- * has nothing to install.
+ * has nothing to install. A plugin that declares *no* requirement for the thing
+ * being filtered on is kept: an absent requirement is not an incompatible one,
+ * and the client-side installer reads it the same way.
  */
 function accepts(record: PluginSummaryRecord, query: PluginListQuery): boolean {
   const latest = record.latestApprovedVersion
   if (latest === null) return false
   const { dsh, minManagerVersion: manager } = latest.compatibility
-  if (query.dsh !== undefined && (dsh === undefined || !satisfies(query.dsh, dsh))) return false
-  if (query.manager !== undefined) {
-    if (manager === undefined) return false
+  if (query.dsh !== undefined && dsh !== undefined && !satisfies(query.dsh, dsh)) return false
+  if (query.manager !== undefined && manager !== undefined) {
     // `minManagerVersion` is a lower bound, not a range: the plugin needs a
-    // manager at least this new.
+    // manager at least this new. A plugin that declares no lower bound imposes no
+    // manager requirement, so the filter must not drop it — the Host sends its
+    // manager version on *every* catalog request, and reading "unpinned" as
+    // "incompatible" would hide every plugin that never pinned one.
     const order = compareVersions(query.manager, manager)
     if (order === null || order < 0) return false
   }

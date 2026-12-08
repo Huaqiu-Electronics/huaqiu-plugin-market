@@ -122,6 +122,17 @@ architecture and the reasoning behind each rule in
 | `POST /admin/submissions/:id/approve` | Publish the version |
 | `POST /admin/submissions/:id/reject` | Record the reason, leave it unpublished |
 | `POST /admin/plugins/:name/withdraw` | Remove a plugin from the catalog |
+
+Two rules govern the compatibility filters (`dsh=`, `manager=`), and the DSH
+plugin applies the same ones locally before it offers an install:
+
+- A requirement the plugin does **not** declare is never a rejection. The client
+  sends its own `dsh` and `manager` on every request, so treating "unpinned" as
+  "incompatible" would hide every plugin that never pinned one.
+- A prerelease runtime (`0.2.2-rc.1`) is admitted by a range that would accept
+  its release (`>=0.2.0-rc.1 <0.3.0-0`), because DSH itself ships prereleases.
+  The range's bounds still decide, so `<0.3.0-0` keeps `0.3.0-rc.1` out, and an
+  exact pin still means the release.
 | `POST /admin/plugins/:name/versions/:version/withdraw` | Withdraw one version |
 | `GET /api/health` | Liveness + database reachability |
 

@@ -8,9 +8,11 @@
  * matcher — and therefore cannot disagree about what `^0.2.2-rc.1` means.
  *
  * Supported grammar: exact version, `*`, `^`, `~`, `>=`, `>`, `<=`, `<`, `=`,
- * and whitespace-separated conjunctions. Prereleases satisfy a range only when
- * the range names a prerelease of the same major.minor.patch, matching the
- * SemVer 2.0.0 reading npm uses.
+ * and whitespace-separated conjunctions. Prereleases satisfy a range when the
+ * range names a prerelease of the same major.minor.patch (npm's opt-in rule),
+ * or when the candidate's release counterpart would satisfy the range. The
+ * second clause exists because DSH itself ships prerelease runtimes: without it
+ * a plugin's `<0.3.0` style range would refuse every `0.2.x` release candidate.
  */
 
 export interface ParsedVersion {
@@ -168,11 +170,26 @@ export function satisfies(version: string, range: string): boolean {
   if (!comparators.every((comparator) => allows(candidate, comparator))) return false
 
   if (candidate.prerelease.length === 0) return true
-  // A prerelease is only admissible when the range names a prerelease of the
-  // same version core (npm's opt-in rule).
-  return comparators.some(
-    (comparator) => comparator.version.prerelease.length > 0 && sameCore(comparator.version, candidate),
-  )
+
+  // npm's opt-in rule: a prerelease is admissible when the range names a
+  // prerelease of the same version core.
+  if (comparators.some((comparator) => comparator.version.prerelease.length > 0 && sameCore(comparator.version, candidate))) {
+    return true
+  }
+
+  // That rule alone is too narrow for this catalog. DSH ships prerelease
+  // runtimes (`0.2.2-rc.1`), so a plugin declaring the ordinary
+  // `>=0.2.0-rc.1 <0.3.0-0` would be rejected on *every* prerelease build: the
+  // plugin is compatible by intent and incompatible only because the range's
+  // anchor names 0.2.0 rather than 0.2.2. Admit such a candidate when its
+  // release counterpart would satisfy the range — the range's own bounds still
+  // decide, so `<0.3.0-0` continues to exclude `0.3.0-rc.1`.
+  //
+  // Exact pins keep the strict reading: `1.2.3` means the release, not its
+  // release candidates.
+  if (!comparators.some((comparator) => comparator.operator !== '=' && comparator.operator !== '')) return false
+  const release: ParsedVersion = { ...candidate, prerelease: [] }
+  return comparators.every((comparator) => allows(release, comparator))
 }
 
 /** Whether a range string is syntactically usable, for validation messages. */

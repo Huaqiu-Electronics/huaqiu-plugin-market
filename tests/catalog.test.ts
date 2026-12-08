@@ -102,16 +102,38 @@ describe('catalog queries', () => {
     expect(onNewRuntime.items.map((item) => item.name)).toEqual(['@fixture/new'])
   })
 
+  it('lists a plugin on a prerelease runtime when its range covers that line', async () => {
+    // The exact shape that hid a published theme from the desktop: the runtime is
+    // `0.2.2-rc.1` and the plugin declares `>=0.2.0-rc.1 <0.3.0-0`. npm's
+    // same-core rule alone would refuse it, because the range names 0.2.0.
+    const h = harness()
+    await publish(h, { name: '@fixture/theme', version: '1.0.0', dsh: '>=0.2.0-rc.1 <0.3.0-0' })
+
+    const result = await h.services.catalog.listPlugins(query({ dsh: '0.2.2-rc.1', manager: '0.7.32' }))
+    expect(result.items.map((item) => item.name)).toEqual(['@fixture/theme'])
+  })
+
   it('filters by a minimum manager version', async () => {
     const h = harness()
     await publish(h, { name: '@fixture/manager2', version: '1.0.0', minManagerVersion: '0.8.0' })
     await publish(h, { name: '@fixture/plain', version: '1.0.0' })
 
+    // A plugin that pins no manager is kept: it states no requirement to violate,
+    // and the Host sends its manager version on every catalog request, so reading
+    // "unpinned" as "incompatible" would hide it permanently.
     const old = await h.services.catalog.listPlugins(query({ manager: '0.7.0' }))
-    expect(old.items).toHaveLength(0)
+    expect(old.items.map((item) => item.name)).toEqual(['@fixture/plain'])
 
     const current = await h.services.catalog.listPlugins(query({ manager: '0.8.1' }))
-    expect(current.items.map((item) => item.name)).toEqual(['@fixture/manager2'])
+    expect(current.items.map((item) => item.name).sort()).toEqual(['@fixture/manager2', '@fixture/plain'])
+  })
+
+  it('keeps a plugin that declares no DSH requirement', async () => {
+    const h = harness()
+    await publish(h, { name: '@fixture/unpinned', version: '1.0.0' })
+
+    const result = await h.services.catalog.listPlugins(query({ dsh: '0.2.2-rc.1' }))
+    expect(result.items.map((item) => item.name)).toEqual(['@fixture/unpinned'])
   })
 })
 
