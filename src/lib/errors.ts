@@ -56,9 +56,34 @@ export const unsupportedArtifact = (message: string, details?: Record<string, un
 export const artifactMismatch = (message: string, details?: Record<string, unknown>): AppError =>
   new AppError('artifact_mismatch', message, details === undefined ? {} : { details })
 
+/**
+ * Is this one of ours?
+ *
+ * `instanceof` is checked first and is enough inside one module graph — the
+ * automated suite, a single bundle. It is *not* enough under Next's dev server,
+ * where the same `AppError` class can be instantiated from two copies of this
+ * module: a service thrown `unauthorized()` from one copy failed the check in the
+ * other, so a 401 became a 500 "the marketplace failed to handle this request"
+ * (and a missing submission became a 500 instead of a 404). The structural check
+ * accepts the shape a copy of this class produces, restricted to the codes on the
+ * wire, so no other thrown object can claim to be one.
+ */
+export function isAppError(error: unknown): error is AppError {
+  if (error instanceof AppError) return true
+  if (typeof error !== 'object' || error === null) return false
+  const candidate = error as { name?: unknown; code?: unknown; status?: unknown; message?: unknown }
+  return (
+    candidate.name === 'AppError' &&
+    typeof candidate.code === 'string' &&
+    candidate.code in DEFAULT_STATUS &&
+    typeof candidate.status === 'number' &&
+    typeof candidate.message === 'string'
+  )
+}
+
 /** Convert any thrown value into the wire body, without leaking internals. */
 export function toErrorBody(error: unknown): { body: ErrorBody; status: number } {
-  if (error instanceof AppError) {
+  if (isAppError(error)) {
     return {
       status: error.status,
       body: {

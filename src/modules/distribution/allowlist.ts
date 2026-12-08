@@ -43,6 +43,30 @@ export function isPrivateAddress(address: string): boolean {
 }
 
 /**
+ * Whether `host` matches an allow-list entry: exactly, or as a `*.suffix`
+ * entry, which covers every subdomain but not the bare suffix itself.
+ *
+ * The wildcard exists because a storage service names the host that actually
+ * serves the bytes, and that is routinely a dedicated one (`file.eda.cn`), not
+ * the site the API lives on. It sits on top of — not instead of — the DNS gate
+ * below, so a name that resolves to a private address is still refused.
+ *
+ * @param host - the hostname from the artifact URL (lower-case).
+ * @param allowedHosts - configured entries, exact or `*.suffix`.
+ */
+export function hostAllowed(host: string, allowedHosts: readonly string[]): boolean {
+  const target = host.toLowerCase()
+  return allowedHosts.some((entry) => {
+    const pattern = entry.trim().toLowerCase()
+    if (pattern === '') return false
+    if (pattern === target) return true
+    if (!pattern.startsWith('*.')) return false
+    const suffix = pattern.slice(1)
+    return target.endsWith(suffix) && target.length > suffix.length
+  })
+}
+
+/**
  * Validate an artifact URL against the policy.
  *
  * @param value - the submitted URL.
@@ -65,8 +89,11 @@ export function assertArtifactUrl(value: string, policy: Pick<ArtifactPolicy, 'a
     throw unsupportedArtifact('the artifact URL must use the default HTTPS port')
   }
   const host = url.hostname.toLowerCase()
-  if (!policy.allowedHosts.includes(host)) {
-    throw unsupportedArtifact('the artifact URL host is not an approved storage host', { host })
+  if (!hostAllowed(host, policy.allowedHosts)) {
+    throw unsupportedArtifact('the artifact URL host is not an approved storage host', {
+      host,
+      allowedHosts: policy.allowedHosts.join(','),
+    })
   }
   if (isIP(host) !== 0) throw unsupportedArtifact('the artifact URL must name a host, not an address')
   return url

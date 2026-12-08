@@ -19,14 +19,78 @@ pnpm db:migrate:dev     # needs the PostgreSQL from .env
 pnpm dev                # http://localhost:3090
 ```
 
-With no `DATABASE_URL` the service runs on an in-memory repository and a stub
-artifact source: useful for working on the UI, not for keeping data.
+With no `DATABASE_URL` the service keeps its state in `POC_STORE_FILE`
+(`.data/marketplace-store.json` by default) instead of PostgreSQL: one process,
+one JSON file, rewritten atomically after every write. Artifact verification
+still fetches the submitted URL over the network in that mode — it never depended
+on the database. `POC_STORE_FILE=off` keeps everything in memory instead, where a
+restart or a dev-server recompile starts empty. Set `ARTIFACT_SOURCE=offline` to
+turn verification off deliberately.
 
-Local admin access:
+Admin portal: open <http://localhost:3090/admin/submissions> and sign in at
+`/login` with **`admin` / `huaqiu`** (POC build default — see [POC sign-in](#poc-sign-in)).
+With `ALLOW_DEV_IDENTITY=1` you can instead pick an identity directly:
 
 ```text
 http://localhost:3090/dev-login?user=reviewer&roles=admin
 ```
+
+In the queue, the plugin name is a link to the artifact itself: it downloads the
+exact bytes the submission was verified from (`Content-Disposition: attachment`,
+so the page underneath does not move), and the digest is rechecked before the
+bytes are served. **Open** goes to the decision page.
+
+## Identity
+
+A request proves a Huaqiu credential and names its holder, and the two facts come
+from different places:
+
+| Input | Who fills it | What it means |
+| --- | --- | --- |
+| `x-user-token` header / `huaqiu_token` cookie | DSH Host / SSO front end | the credential to prove |
+| `x-huaqiu-user` header / `huaqiu_user` cookie | DSH Host (from the same session) | whose credential it is |
+| `x-huaqiu-nickname`, percent-encoded | DSH Host | display name, optional |
+
+The token is checked with `GET https://www.eda.cn/api/token/validate?token=…`,
+which answers `{ code: 200000, result: boolean }` and **no user id** — the same
+endpoint `@huaqiu/dsh-auth` uses. Hence the second input: the marketplace knows
+a credential is live, and the Host says who holds it. Set `HUAQIU_IDENTITY_URL`
+only if you have an endpoint that resolves the user itself; it is then preferred
+and nothing is taken on trust.
+
+| Situation | Answer |
+| --- | --- |
+| no token | anonymous — browsing works |
+| token the platform rejects | `401 the supplied Huaqiu token is not valid` |
+| token accepted, no `x-huaqiu-user` | `400 the x-huaqiu-user header is required` |
+| check unreachable | `503 the Huaqiu token check is unavailable; retry shortly` |
+
+### POC sign-in
+
+The POC build ships one account so the portal is walkable without a Huaqiu
+session: **`admin` / `huaqiu`**, at `/login`. It is configured by
+`POC_ADMIN_USERNAME` / `POC_ADMIN_PASSWORD` (defaults shown), folded into the
+admin bootstrap grant, and consulted **only** when a request carries no Huaqiu
+credential — a real session always wins, and a *rejected* token is never rescued
+by the cookie, so a stale token still reports a stale token.
+
+The session is a stateless `HttpOnly` cookie (`poc_session`) signed with a key
+derived from the password: changing the password signs everyone out, and there is
+no session store to keep. `POC_PASSWORD_LOGIN=0` removes the account and 404s
+`/login`; do that before the service is reachable by anyone outside the POC.
+This is a demo affordance, not an identity integration — one shared account, no
+lockout, and no per-user audit trail.
+
+`ALLOW_DEV_IDENTITY=1` adds a header/cookie identity behind all of that
+(`x-dev-user`, `x-dev-roles`, or `/dev-login`). It is a **fallback**: a request
+that carries a Huaqiu token is still checked against the platform, so a dev flag
+no longer discards real credentials, and a request with no token authenticates by
+header as before. Production configuration refuses the flag outright.
+
+If every authenticated call answers `401 authentication is required`, that is
+this deployment resolving no identity at all — not an expired token. That
+fallback no longer exists; a misconfigured instance now refuses the request in a
+way that names the cause.
 
 ## Docker
 
@@ -69,7 +133,7 @@ the deployment's bootstrap lists. There is no password system here.
 
 ```bash
 pnpm typecheck
-pnpm test        # 90 unit/integration tests, in-memory + stub artifacts
+pnpm test        # 152 unit/integration tests, in-memory + stub artifacts
 pnpm build       # Next.js standalone output
 ```
 

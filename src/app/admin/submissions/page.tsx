@@ -34,7 +34,8 @@ export default async function AdminSubmissionsPage({
       <h1>Submission queue</h1>
       <p className="lede">
         Approving publishes the version and makes it discoverable within one transaction; rejecting
-        records the reason and leaves it unpublished.
+        records the reason and leaves it unpublished. The plugin name downloads the uploaded artifact;
+        Use <strong>Open</strong> to review it.
       </p>
 
       <div className="toolbar">
@@ -58,15 +59,26 @@ export default async function AdminSubmissionsPage({
               <th>Status</th>
               <th>Submitted</th>
               <th>Artifact</th>
+              <th>Review</th>
             </tr>
           </thead>
           <tbody>
             {result.items.map((submission) => (
               <tr key={submission.id}>
                 <td>
-                  <Link href={`/admin/submissions/${submission.id}`}>
+                  {/*
+                    A plain anchor, not `next/link`: clicking the name downloads
+                    the uploaded artifact, and a client-side navigation would
+                    replace the queue with a ZIP that never arrives. The route
+                    answers with `Content-Disposition: attachment`, so the page
+                    underneath stays exactly where it was.
+                  */}
+                  <a
+                    href={`/admin/submissions/${submission.id}/artifact`}
+                    title={`Download ${submission.pluginName ?? 'the artifact'} ${submission.version}`}
+                  >
                     {submission.pluginName ?? '(new identity)'}
-                  </Link>
+                  </a>
                 </td>
                 <td className="mono">{submission.version}</td>
                 <td>{submission.submitter}</td>
@@ -76,6 +88,9 @@ export default async function AdminSubmissionsPage({
                 <td>{new Date(submission.submittedAt).toISOString().replace('T', ' ').slice(0, 16)}</td>
                 <td className="mono">
                   {submission.artifact.size} B · {submission.artifact.sha512.slice(0, 16)}…
+                </td>
+                <td>
+                  <Link href={`/admin/submissions/${submission.id}`}>Open</Link>
                 </td>
               </tr>
             ))}

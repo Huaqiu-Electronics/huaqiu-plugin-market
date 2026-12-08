@@ -32,7 +32,7 @@ src/
 │   ├── review/                 approve, reject, withdraw (transactional)
 │   └── distribution/           artifact URL policy, ZIP inspection, manifests
 ├── infrastructure/
-│   ├── database/               repository contract + Prisma and in-memory adapters
+│   ├── database/               repository contract + Prisma, file-backed and in-memory adapters
 │   ├── datastream/             artifact-storage adapter seam
 │   └── logging/                (see src/lib/logger.ts)
 ├── contracts/                  Zod schemas shared by routes and the OpenAPI doc
@@ -79,8 +79,11 @@ behind.
 ## 4. Artifact safety
 
 * **URL policy** — HTTPS only, default port, no embedded credentials, host must be
-  on `ARTIFACT_ALLOWED_HOSTS`, and the host must resolve to a public address. The
-  DNS check exists because an allow-listed host name is not a guarantee.
+  on `ARTIFACT_ALLOWED_HOSTS` (exactly, or via a `*.suffix` entry), and the host
+  must resolve to a public address. The DNS check exists because an allow-listed
+  host name is not a guarantee. Note that the datastream upload endpoint
+  (`www.eda.cn`) returns URLs on `file.eda.cn`: the bytes are served from a
+  different host than the API that accepted them, so both are on the default list.
 * **Transport limits** — declared and streamed size caps, request timeout, at most
   two redirects, each re-checked against the policy.
 * **Archive inspection** (no extraction to disk) — central-directory parse; refuses
@@ -120,14 +123,66 @@ Roles: anonymous (browse), contributor (submit, read own submissions), reviewer
 
 The service runs no login of its own (spec §7). A request carries a Huaqiu token
 (`x-user-token` header, or a `huaqiu_token` cookie set by the SSO front end when
-browsing the portal); the token is verified against `HUAQIU_IDENTITY_URL`, which
-answers with the canonical user id. Roles are recomputed on every request from the
-persisted user row plus `ADMIN_USER_IDS` / `REVIEWER_USER_IDS`, so revoking a grant
-takes effect on the next request and a browser-supplied role claim is discarded.
+browsing the portal). Roles are recomputed on every request from the persisted
+user row plus `ADMIN_USER_IDS` / `REVIEWER_USER_IDS`, so revoking a grant takes
+effect on the next request and a browser-supplied role claim is discarded.
 
-`ALLOW_DEV_IDENTITY=1` enables a header/cookie identity for the local loop and the
-test suite. Production configuration refuses it, and refuses to boot without a
-Huaqiu identity endpoint.
+The token is checked against `HUAQIU_VALIDATE_URL`
+(`https://www.eda.cn/api/token/validate` by default) — the same endpoint
+`@huaqiu/dsh-auth` uses to decide whether a session is still live. It answers
+`{ code: 200000, result: boolean }`: it says whether a credential is genuine and
+**never whose it is**. The caller is therefore named in `x-huaqiu-user`, which is
+read only after the token is accepted:
+
+- no token → anonymous (the catalog stays readable);
+- token the platform rejects → `401 unauthorized`, "the supplied Huaqiu token is
+  not valid";
+- token accepted but no `x-huaqiu-user` → `400 invalid_input`, which names the
+  missing header instead of implying the visitor is signed out;
+- a deployment with an endpoint that resolves the user itself sets
+  `HUAQIU_IDENTITY_URL`, which is preferred and needs no assertion at all.
+
+Stated plainly, because it matters for threat modelling: while only the boolean
+check exists, the user id is attested by the client (the DSH Host, which owns the
+session) rather than derived by this service. Publication still needs review,
+package-name ownership is first-come, and every submission records the
+submitting id, so the exposure is bounded — and it disappears the moment
+`HUAQIU_IDENTITY_URL` is available.
+
+`ALLOW_DEV_IDENTITY=1` adds a header/cookie identity for the local loop and the
+test suite (`x-dev-user` / `dev_user`). It used to rank *above* the token check,
+which meant a dev-identity marketplace silently discarded every real credential —
+a signed-in DSH Host was answered "authentication is required" while its token
+was never looked at. It now ranks *below*: the token check answers first, and the
+dev header answers only a request that carries no token at all, so offline work
+still needs no network. Production configuration refuses the flag. There is no
+longer a silent "authenticate nobody" fallback either: that used to boot cleanly
+and answer `401 authentication is required` to every authenticated call, which is
+indistinguishable from a bad token and is exactly the trap this note replaces.
+Production also refuses a plaintext `HUAQIU_VALIDATE_URL`, because the token
+travels in its query string and would land in proxy access logs.
+
+### POC portal account
+
+The proof-of-concept build additionally accepts a password at `/login`
+(`POC_ADMIN_USERNAME` / `POC_ADMIN_PASSWORD`, default `admin` / `huaqiu`). It is
+modelled as a **fallback** in the provider chain, not a fourth rank: the base
+provider is consulted first, and the account answers only when it reported
+`null` — "no credential present". A base provider that *throws* (a stale token)
+is not caught, so a rejected Huaqiu credential is never rescued by a portal
+cookie.
+
+Roles come from the ordinary bootstrap path: the account's external id is folded
+into `adminUserIds`, so `resolveRoles` grants `admin` exactly as it does for any
+listed id, and `POC_PASSWORD_LOGIN=0` revokes it with everything else. The session
+is a stateless `v1.<payload>.<hmac>` cookie signed with a key derived from the
+credentials, which makes a password change a global logout and leaves nothing to
+store or rotate. `POC_PASSWORD_LOGIN=0` also 404s the sign-in route.
+
+This is a deliberate POC exception to "no login of its own", and the trade-off is
+named: one shared account, no lockout, no per-user audit trail. It must be
+switched off (or repointed at a real secret) before the service faces anything
+other than the POC.
 
 ## 7. Failure behaviour
 
@@ -161,8 +216,18 @@ Huaqiu identity endpoint.
 
 ## 9. Testing strategy
 
-Ordinary tests run on the in-memory repository and a stub artifact source: no
-PostgreSQL, no Datastream, no network. Prisma is exercised by deployment, not by
-the suite, and every rule under test is enforced in the service layer — where both
-adapters inherit it. Live Datastream checks are separate, opt-in, and never part of
+Ordinary tests run on the in-memory repository and a stub artifact source that the
+harness injects explicitly: no PostgreSQL, no Datastream, no network. The stub is a
+test seam, not a fallback — a process that is merely missing `DATABASE_URL` still
+verifies artifacts over the network (`ARTIFACT_SOURCE=http`, the default).
+
+A checkout without `DATABASE_URL` runs on the **file-backed** adapter
+(`POC_STORE_FILE`, default `.data/marketplace-store.json`): the same in-memory
+state, snapshotted atomically after every mutation. It exists because a demo has to
+survive a restart and because a Next dev server re-evaluates the module graph when
+it compiles a route for the first time — with a purely in-memory store, opening a
+submission detail page made that submission "not found" and left the queue behind
+it empty. The graph is additionally pinned on `globalThis` for the same reason.
+Prisma is exercised by deployment, not by the suite, and every rule under test is
+enforced in the service layer — where all adapters inherit it. Live Datastream checks are separate, opt-in, and never part of
 `pnpm test` (spec §11).

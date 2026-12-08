@@ -31,8 +31,8 @@ export function createDatastreamSource(options: DatastreamOptions): ArtifactSour
 
 /**
  * The offline adapter: serves pre-registered archives. Used by the test suite and
- * by a checkout with no database, where it refuses every URL instead of pretending
- * an upload happened.
+ * by a deployment that explicitly asks for it, where it refuses every URL instead
+ * of pretending an upload happened.
  */
 export function createOfflineDatastreamSource(
   archives: ReadonlyMap<string, Buffer> = new Map(),
@@ -40,9 +40,19 @@ export function createOfflineDatastreamSource(
   return createStubArtifactSource(archives)
 }
 
-/** Choose the adapter for a deployment. */
+/**
+ * Choose the adapter for a deployment.
+ *
+ * This reads `ARTIFACT_SOURCE` and nothing else. It used to be keyed on
+ * `DATABASE_URL`, which conflated two unrelated decisions: verifying an artifact
+ * is an HTTP read of a public URL and needs no database at all, while the
+ * database decides whether a *submission* survives a restart. The conflation
+ * made a checkout without PostgreSQL refuse every real artifact with "not
+ * available from the stub source" — a refusal that named an internal adapter and
+ * told an honest publisher nothing.
+ */
 export function datastreamSourceFor(config: Config): ArtifactSource {
-  if (config.databaseUrl === undefined && config.nodeEnv !== 'production') {
+  if (config.artifactSource === 'offline') {
     return createOfflineDatastreamSource()
   }
   return createDatastreamSource({

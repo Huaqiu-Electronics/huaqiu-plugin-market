@@ -142,6 +142,13 @@ paths:
 
         A submission does not publish a version. Approval is an administrative
         decision.
+
+        Besides the token, the caller names itself in `x-huaqiu-user`: the Huaqiu
+        token check answers `result: boolean`, so authenticity and identity are
+        two separate facts. Omit it and the call fails with `400 invalid_input`
+        naming the header — never a 401, which would read as "signed out".
+      parameters:
+        - $ref: '#/components/parameters/HuaqiuUser'
       requestBody:
         required: true
         content:
@@ -376,11 +383,27 @@ components:
       in: header
       name: x-user-token
       description: |
-        A Huaqiu access token. The marketplace verifies it with the Huaqiu
-        identity service and resolves the user id and roles server-side; role
-        claims sent by a client are ignored.
+        A Huaqiu access token, verified against `HUAQIU_VALIDATE_URL`
+        (`https://www.eda.cn/api/token/validate`) — the same check
+        `@huaqiu/dsh-auth` runs. That check answers "genuine or not" and no user
+        id, so a caller must also send `x-huaqiu-user`; when a deployment sets
+        `HUAQIU_IDENTITY_URL`, the identity is resolved server-side and the
+        asserted id is ignored. Roles are always resolved server-side; role
+        claims sent by a client are discarded.
 
   parameters:
+    HuaqiuUser:
+      name: x-huaqiu-user
+      in: header
+      required: true
+      description: |
+        The caller's Huaqiu user id, read only after the token is accepted. The
+        DSH Host fills it from the session that produced the token. A browser
+        sends `huaqiu_user` as a cookie instead, which is how the portal signs
+        in without setting headers. A display name may accompany it in
+        `x-huaqiu-nickname`, percent-encoded.
+      schema: { type: string, example: '10086' }
+
     PluginName:
       name: name
       in: path

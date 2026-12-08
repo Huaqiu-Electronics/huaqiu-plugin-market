@@ -58,9 +58,14 @@ export default async function AdminSubmissionDetailPage({
           <dt>Release notes</dt>
           <dd>{submission.releaseNotes ?? '—'}</dd>
         </dl>
-        <p className="muted" style={{ marginBottom: 0 }}>
+        <p className="muted">
           The digest above was recomputed from the artifact bytes during submission; the client's
           claim was only compared against it.
+        </p>
+        <p style={{ marginBottom: 0 }}>
+          {/* Plain anchor: the route answers with an attachment, so the reviewer
+              stays on this page instead of navigating into a ZIP. */}
+          <a href={`/admin/submissions/${submission.id}/artifact`}>Download artifact</a>
         </p>
       </div>
 

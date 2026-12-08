@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { createHash } from 'node:crypto'
-import { assertArtifactUrl, createHttpArtifactSource, isPrivateAddress } from '@/modules/distribution/allowlist'
+import { assertArtifactUrl, createHttpArtifactSource, hostAllowed, isPrivateAddress } from '@/modules/distribution/allowlist'
 import { verifyArtifact, sha512Of } from '@/modules/distribution/artifact'
 import { createStubArtifactSource } from '@/modules/distribution/allowlist'
+import { loadConfig } from '@/lib/config'
 import { AppError } from '@/lib/errors'
 import { pluginZip } from './support/zip'
 
@@ -20,6 +21,25 @@ describe('artifact URL policy', () => {
     expect(() => assertArtifactUrl('https://user:pass@www.eda.cn/a.zip', ALLOWED)).toThrow(/credentials/i)
     expect(() => assertArtifactUrl('https://www.eda.cn:8443/a.zip', ALLOWED)).toThrow(/default HTTPS port/i)
     expect(() => assertArtifactUrl('https://127.0.0.1/a.zip', ALLOWED)).toThrow(/approved storage host|host, not an address/i)
+  })
+
+  it('accepts the host the datastream upload actually returns', () => {
+    // Observed live: POST www.eda.cn/openapi/datastream/upload answers
+    // result.url = https://file.eda.cn/web1/M00/…zip, so the bytes are served
+    // from a host the upload API never names.
+    const defaults = { allowedHosts: loadConfig({ NODE_ENV: 'test' } as NodeJS.ProcessEnv).artifactAllowedHosts }
+    expect(assertArtifactUrl('https://file.eda.cn/web1/M00/E0/56/a.zip', defaults).hostname).toBe('file.eda.cn')
+  })
+
+  it('treats a *.suffix entry as covering subdomains only', () => {
+    const wildcard = { allowedHosts: ['*.eda.cn'] }
+    expect(assertArtifactUrl('https://file.eda.cn/a.zip', wildcard).hostname).toBe('file.eda.cn')
+    expect(hostAllowed('a.b.eda.cn', ['*.eda.cn'])).toBe(true)
+    expect(hostAllowed('eda.cn', ['*.eda.cn'])).toBe(false)
+    // Not a substring match on the tail of some other registrable name.
+    expect(hostAllowed('evil-eda.cn', ['*.eda.cn'])).toBe(false)
+    expect(hostAllowed('eda.cn.example', ['*.eda.cn'])).toBe(false)
+    expect(() => assertArtifactUrl('https://file.eda.cn/a.zip', { allowedHosts: ['www.eda.cn'] })).toThrow(/approved storage host/i)
   })
 
   it('classifies private addresses', () => {

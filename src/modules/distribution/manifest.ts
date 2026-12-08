@@ -31,6 +31,8 @@ const DENIED_ENTRY = [
   { pattern: /(^|\/)node_modules(\/|$)/i, reason: 'contains node_modules' },
   { pattern: /(^|\/)\.git(\/|$)/i, reason: 'contains a git directory' },
   { pattern: /(^|\/)\.env(\.[^/]*)?$/i, reason: 'contains an environment file' },
+  // A package directory accumulates these; each can carry a registry token.
+  { pattern: /(^|\/)\.(?:npmrc|yarnrc|netrc)$/i, reason: 'contains a credential file' },
   { pattern: /(^|\/)\.plugin-manager(\/|$)/i, reason: 'contains DSH manager state' },
 ]
 

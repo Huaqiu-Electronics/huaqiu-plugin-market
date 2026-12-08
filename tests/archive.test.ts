@@ -136,6 +136,17 @@ describe('manifest validation', () => {
     expect(() => readManifest(bytes, inspectionOf(bytes))).toThrow(/node_modules/i)
   })
 
+  it('refuses a package that carries a registry credential file', () => {
+    for (const file of ['.npmrc', 'nested/.yarnrc', '.netrc']) {
+      const bytes = pluginZip({
+        name: '@fixture/plugin',
+        version: '1.0.0',
+        extra: { [file]: '//registry.example/:_authToken=secret\n' },
+      })
+      expect(() => readManifest(bytes, inspectionOf(bytes)), file).toThrow(/credential file/i)
+    }
+  })
+
   it('refuses an unparsable engines.dsh', () => {
     const bytes = buildZip([
       {

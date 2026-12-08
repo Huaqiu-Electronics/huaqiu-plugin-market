@@ -243,6 +243,7 @@ p.lede {
 
 input[type='search'],
 input[type='text'],
+input[type='password'],
 select,
 textarea {
   font: inherit;
@@ -284,6 +285,15 @@ button[type='submit'] {
 button.danger {
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+}
+
+/* A control that belongs in a toolbar beside links, not a primary call to action. */
+button.signout {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text);
+  padding: 0;
+  text-decoration: underline;
 }
 
 table {
