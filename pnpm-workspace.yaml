@@ -1,0 +1,8 @@
+# Single-package workspace: pnpm 11 reads its build-script permissions here.
+packages:
+  - '.'
+allowBuilds:
+  '@prisma/client': true
+  '@prisma/engines': true
+  prisma: true
+  esbuild: true

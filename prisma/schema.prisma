@@ -1,0 +1,166 @@
+// Huaqiu Plugin Market — persistent model.
+//
+// The marketplace owns metadata, workflow state and audit. It never stores a
+// plugin's bytes (they live in Datastream) and never stores local DSH runtime
+// state (spec §1, §12).
+//
+// Immutability is a database fact, not a convention: a published PluginVersion
+// is never updated in place — a replacement is a new row (spec §4). The service
+// layer enforces it; the schema supports it by keeping every version's
+// artifact facts on the version row itself.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Visibility {
+  PUBLIC
+  PRIVATE
+}
+
+enum PluginStatus {
+  ACTIVE
+  WITHDRAWN
+}
+
+enum VersionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  WITHDRAWN
+}
+
+enum SubmissionStatus {
+  SUBMITTED
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  WITHDRAWN
+}
+
+enum ReviewDecision {
+  APPROVE
+  REJECT
+  WITHDRAW
+  REQUEST_CHANGES
+}
+
+/// Contributor, reviewer and administrator identity.
+/// Rows are created on first authenticated request; no password is ever stored.
+model User {
+  id          String   @id @default(cuid())
+  externalId  String   @unique
+  displayName String
+  roles       String[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  plugins     Plugin[]
+  submissions Submission[]
+  reviews     Review[]
+  audits      AuditEvent[]
+}
+
+/// A stable marketplace identity, addressed by its package name (spec §4).
+model Plugin {
+  id            String       @id @default(cuid())
+  name          String       @unique
+  displayName   String
+  description   String
+  category      String
+  iconUrl       String?
+  authorId      String
+  repositoryUrl String?
+  visibility    Visibility   @default(PUBLIC)
+  status        PluginStatus @default(ACTIVE)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  author      User            @relation(fields: [authorId], references: [id])
+  versions    PluginVersion[]
+  submissions Submission[]
+
+  @@index([status, visibility, category])
+  @@index([authorId])
+}
+
+/// One immutable release. `(pluginId, version)` is unique (spec §4).
+model PluginVersion {
+  id            String        @id @default(cuid())
+  pluginId      String
+  version       String
+  description   String?
+  artifactUrl   String
+  sha512        String
+  artifactSize  Int
+  manifest      Json
+  compatibility Json
+  status        VersionStatus @default(PENDING)
+  createdAt     DateTime      @default(now())
+  publishedAt   DateTime?
+
+  plugin       Plugin       @relation(fields: [pluginId], references: [id], onDelete: Cascade)
+  submissions  Submission[]
+
+  @@unique([pluginId, version])
+  @@index([pluginId, status])
+}
+
+/// A contributor's request to publish a version. One version may collect more
+/// than one submission over time (a rejected attempt followed by a fixed one),
+/// which is why this is not unique per version.
+model Submission {
+  id           String           @id @default(cuid())
+  pluginId     String?
+  versionId    String
+  submitterId  String
+  artifactUrl  String
+  artifactSha  String
+  metadata     Json
+  status       SubmissionStatus @default(SUBMITTED)
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  plugin    Plugin?       @relation(fields: [pluginId], references: [id], onDelete: SetNull)
+  version   PluginVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  submitter User          @relation(fields: [submitterId], references: [id])
+  reviews   Review[]
+
+  @@index([status, createdAt])
+  @@index([submitterId])
+}
+
+/// Append-only administrative decision record (spec §4).
+model Review {
+  id           String         @id @default(cuid())
+  submissionId String
+  reviewerId   String
+  decision     ReviewDecision
+  comment      String?
+  createdAt    DateTime       @default(now())
+
+  submission Submission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  reviewer   User       @relation(fields: [reviewerId], references: [id])
+
+  @@index([submissionId, createdAt])
+}
+
+/// Publication, withdrawal and review events, for the admin audit trail.
+model AuditEvent {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String
+  targetType String
+  targetId   String
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([targetType, targetId, createdAt])
+}

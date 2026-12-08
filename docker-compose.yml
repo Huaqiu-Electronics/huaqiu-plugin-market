@@ -1,0 +1,58 @@
+# Local development and single-host deployment (spec §10).
+#
+# `docker compose up` starts PostgreSQL, applies migrations once, then runs the
+# marketplace. Credentials come from `.env`; nothing is baked into an image.
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-market}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-market}
+      POSTGRES_DB: ${POSTGRES_DB:-huaqiu_plugin_market}
+    ports:
+      - '5432:5432'
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-market} -d ${POSTGRES_DB:-huaqiu_plugin_market}']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  migrate:
+    build:
+      context: .
+      target: runtime
+    command: ['node', 'node_modules/prisma/build/index.js', 'migrate', 'deploy']
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-market}:${POSTGRES_PASSWORD:-market}@db:5432/${POSTGRES_DB:-huaqiu_plugin_market}?schema=public
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: 'no'
+
+  market:
+    build:
+      context: .
+      target: runtime
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-market}:${POSTGRES_PASSWORD:-market}@db:5432/${POSTGRES_DB:-huaqiu_plugin_market}?schema=public
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3090}
+      ARTIFACT_ALLOWED_HOSTS: ${ARTIFACT_ALLOWED_HOSTS:-www.eda.cn,eda.cn}
+      HUAQIU_IDENTITY_URL: ${HUAQIU_IDENTITY_URL:-}
+      ADMIN_USER_IDS: ${ADMIN_USER_IDS:-}
+      REVIEWER_USER_IDS: ${REVIEWER_USER_IDS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - '3090:3090'
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  db-data:
