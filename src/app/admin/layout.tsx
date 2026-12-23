@@ -6,13 +6,11 @@ import { isReviewer } from '@/modules/identity/service'
 
 /**
  * Admin shell. The role check here is a courtesy: every action and every API
- * route re-checks server-side (spec §7 — never trust the browser's claim).
+ * route re-checks server-side.
  */
 export default async function AdminLayout({ children }: { children: React.ReactNode }): Promise<React.ReactElement> {
   const actor = await currentActor()
   const config = getConfig()
-  // With the POC account switched off there is nothing to sign in to here: the
-  // portal falls back to whatever identity provider the deployment configured.
   const passwordLogin = config.passwordLogin !== undefined
 
   return (
@@ -21,12 +19,9 @@ export default async function AdminLayout({ children }: { children: React.ReactN
       <div className="shell">
         <nav className="toolbar">
           <Link href="/admin/submissions">Submission queue</Link>
-          <Link href="/admin/plugins">Plugins</Link>
           <Link href="/admin/users">Contributors</Link>
           <span className="muted" style={{ marginLeft: 'auto' }}>
-            {actor === null
-              ? 'not signed in'
-              : `${actor.displayName} · ${actor.roles.join(', ')}`}
+            {actor === null ? 'not signed in' : `${actor.displayName} · ${actor.roles.join(', ')}`}
           </span>
           {!passwordLogin ? null : actor === null ? (
             <Link href="/login">Sign in</Link>

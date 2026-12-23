@@ -1,8 +1,8 @@
 /**
- * `POST /api/v1/admin/submissions/:id/approve` — publish the version.
+ * `POST /api/v1/admin/submissions/{id}/approve` — publish the version.
  *
- * Publication is a transaction: version status, submission status, the review
- * row and the audit row commit together (spec §9).
+ * Publication is one transaction: version status, submission status, artifact
+ * latest pointer, the review row and the audit row commit together.
  */
 import { approveSchema } from '@/contracts'
 import { getServices } from '@/lib/container'
@@ -20,6 +20,6 @@ export async function POST(
     const actor = await actorOf(request, services)
     const { id } = await context.params
     const input = await readJson(request, approveSchema)
-    return json(await services.review.approve(id, input, actor))
+    return json(await services.review.approve(decodeURIComponent(id), input, actor))
   })
 }

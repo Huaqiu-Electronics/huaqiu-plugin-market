@@ -20,8 +20,8 @@ const live = process.env.HUAQIU_LIVE === '1'
 describe.skipIf(!live)('Huaqiu token check (live)', () => {
   it('refuses a credential the platform rejects, without touching the network shape', async () => {
     const provider = createValidateIdentityProvider({ timeoutMs: 10_000 })
-    const request = new Request('https://marketplace.test/api/v1/submissions', {
-      headers: { 'x-user-token': '__not_a_real_token__', 'x-huaqiu-user': 'probe' },
+    const request = new Request('https://marketplace.test/api/v1/artifacts', {
+      headers: { 'x-token': '__not_a_real_token__', 'x-huaqiu-user': 'probe' },
     })
     // 401 with a message about the credential — not the generic
     // "authentication is required" that a deployment with no identity

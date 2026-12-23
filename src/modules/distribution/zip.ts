@@ -3,14 +3,14 @@
  *
  * The marketplace never extracts an uploaded artifact to disk — it reads the
  * central directory, refuses anything a DSH installer would refuse, and inflates
- * exactly one entry (`package.json`) to validate the manifest. That keeps the
- * review step free of archive-write risk while still proving the artifact is a
- * real distributable package (spec §5).
+ * only the entries it validates (`huaqiu-market.json`, `package.json`,
+ * `SKILL.md`). That keeps the review step free of archive-write risk while still
+ * proving the artifact is a real distributable package.
  *
  * Refused, by name, below: absolute paths, drive letters, `..` segments,
- * duplicate normalized names, entries outside the single package root, symlinks
- * and other non-regular entry types, ZIP64, encrypted entries, and any archive
- * exceeding the configured count/size/ratio limits.
+ * duplicate normalized names, symlinks and other non-regular entry types, ZIP64,
+ * encrypted entries, unsupported compression methods, and any archive exceeding
+ * the configured count/size/ratio limits.
  *
  * Only the STORE (0) and DEFLATE (8) methods are supported: they are what the
  * DSH packager and every ordinary zip tool produce, and both inflate with
@@ -38,8 +38,6 @@ export interface ZipInspection {
   readonly entries: readonly ZipEntry[]
   /** Total uncompressed bytes. */
   readonly expandedBytes: number
-  /** The single directory every entry lives under, or `''` for a flat archive. */
-  readonly root: string
 }
 
 export interface ZipLimits {
@@ -92,7 +90,7 @@ function isDirectoryEntry(name: string, externalAttributes: number): boolean {
  *
  * @param bytes - the complete archive.
  * @param limits - count, size and compression-ratio bounds.
- * @returns the entry list plus the single root directory.
+ * @returns the entry list plus the expanded byte count.
  * @throws AppError `unsupported_artifact` for every structural refusal.
  */
 export function inspectZip(bytes: Buffer, limits: ZipLimits): ZipInspection {
@@ -112,7 +110,7 @@ export function inspectZip(bytes: Buffer, limits: ZipLimits): ZipInspection {
   if (directoryOffset + directorySize > bytes.length) {
     throw unsupportedArtifact('the archive directory is truncated')
   }
-  if (bytes.readUInt32LE(directoryOffset) === ZIP64_EOCD_SIGNATURE) {
+  if (directoryOffset + 4 <= bytes.length && bytes.readUInt32LE(directoryOffset) === ZIP64_EOCD_SIGNATURE) {
     throw unsupportedArtifact('ZIP64 archives are not supported')
   }
 
@@ -134,8 +132,8 @@ export function inspectZip(bytes: Buffer, limits: ZipLimits): ZipInspection {
     const commentLength = bytes.readUInt16LE(cursor + 32)
     const externalAttributes = bytes.readUInt32LE(cursor + 38)
     const localHeaderOffset = bytes.readUInt32LE(cursor + 42)
-    const nameBytes = bytes.subarray(cursor + 46, cursor + 46 + nameLength)
-    const rawName = nameBytes.toString('utf8')
+    if (cursor + 46 + nameLength > bytes.length) throw unsupportedArtifact('the archive directory is malformed')
+    const rawName = bytes.subarray(cursor + 46, cursor + 46 + nameLength).toString('utf8')
 
     if ((flags & 0x1) !== 0) throw unsupportedArtifact('encrypted archive entries are not supported', { entry: rawName })
     if (method !== 0 && method !== 8) {
@@ -191,54 +189,7 @@ export function inspectZip(bytes: Buffer, limits: ZipLimits): ZipInspection {
     cursor += 46 + nameLength + extraLength + commentLength
   }
 
-  return { entries, expandedBytes, root: singleRoot(entries) }
-}
-
-/**
- * The directory the package lives in: `''` for a flat archive, or the single
- * wrapper directory (`zip -r name.zip name/`).
- *
- * The root is established from `package.json`, not guessed from the entry list:
- * a package is exactly where its manifest is. Two structures are accepted — the
- * manifest at the top level, or the manifest one directory down. Deeper nesting
- * is refused because the installer would have to guess which directory is the
- * package, and any entry *outside* the root is refused because it could not
- * belong to a single package at all.
- */
-function singleRoot(entries: readonly ZipEntry[]): string {
-  const files = entries.filter((entry) => !entry.isDirectory)
-  if (files.length === 0) throw unsupportedArtifact('the archive contains no files')
-
-  const manifests = files
-    .map((entry) => entry.path.split('/'))
-    .filter((segments) => segments[segments.length - 1] === 'package.json')
-
-  const atTop = manifests.some((segments) => segments.length === 1)
-  const nested = manifests.filter((segments) => segments.length === 2)
-  const deep = manifests.filter((segments) => segments.length > 2)
-  if (deep.length > 0) {
-    throw unsupportedArtifact('the package manifest is nested more deeply than one directory', {
-      entry: deep[0]?.join('/'),
-    })
-  }
-
-  const root = atTop ? '' : nested.length === 1 ? (nested[0]?.[0] as string) : ''
-  if (!atTop && nested.length > 1) {
-    throw unsupportedArtifact('the archive contains more than one package root', {
-      roots: [...new Set(nested.map((segments) => segments[0]))].sort(),
-    })
-  }
-
-  if (root !== '') {
-    const outside = files.find((entry) => !entry.path.startsWith(`${root}/`))
-    if (outside !== undefined) {
-      throw unsupportedArtifact('the archive contains entries outside the package root', {
-        entry: outside.path,
-        root,
-      })
-    }
-  }
-  return root
+  return { entries, expandedBytes }
 }
 
 /** Read one entry's bytes, inflating DEFLATE entries. */
@@ -272,8 +223,7 @@ export function readEntryData(bytes: Buffer, entry: ZipEntry): Buffer {
   return inflated
 }
 
-/** Find an entry by normalized path, relative to the archive root. */
-export function entryAt(inspection: ZipInspection, relativePath: string): ZipEntry | undefined {
-  const wanted = inspection.root === '' ? relativePath : `${inspection.root}/${relativePath}`
-  return inspection.entries.find((entry) => !entry.isDirectory && entry.path === wanted)
+/** Find a non-directory entry by normalized path. */
+export function entryAt(entries: readonly ZipEntry[], path: string): ZipEntry | undefined {
+  return entries.find((entry) => !entry.isDirectory && entry.path === path)
 }

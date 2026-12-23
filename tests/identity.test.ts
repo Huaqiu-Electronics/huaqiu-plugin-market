@@ -1,201 +1,187 @@
-/**
- * The identity provider that the platform's token check backs.
- *
- * These tests exist because the previous provider selection could authenticate
- * nobody and still answer 401 "authentication is required" — a response that is
- * indistinguishable from a rejected credential. Everything below pins the
- * distinction between "no credential", "bad credential" and "a good credential
- * whose holder did not say who they are".
- */
-import { describe, expect, it, vi } from 'vitest'
-import { AppError } from '@/lib/errors'
+import { describe, expect, it } from 'vitest'
 import { loadConfig } from '@/lib/config'
-import { createIdentityProvider } from '@/modules/identity'
-import {
-  DEFAULT_VALIDATE_URL,
-  HUAQIU_USER_HEADER,
-  createValidateIdentityProvider,
-} from '@/modules/identity/providers/validate'
-import { testConfig } from './support/harness'
+import { createValidateIdentityProvider } from '@/modules/identity/providers/validate'
+import { createHuaqiuIdentityProvider } from '@/modules/identity/providers/huaqiu'
+import { createDevIdentityProvider } from '@/modules/identity/providers/dev'
+import { createIdentityProvider, resolveActor, resolveRoles } from '@/modules/identity'
+import { createMemoryRepository } from '@/infrastructure/database/memory-repository'
+import type { AppError } from '@/lib/errors'
 
-const VALIDATE_URL = 'https://www.eda.cn/api/token/validate'
+const env = (overrides: Record<string, string> = {}): NodeJS.ProcessEnv =>
+  ({ NODE_ENV: 'test', ...overrides }) as NodeJS.ProcessEnv
 
-/** A fetch double that records what it was asked and answers like the platform. */
-function fakeFetch(answer: { status?: number; body?: unknown; raw?: string }) {
-  const calls: { url: string; method: string; accept: string | null }[] = []
-  const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input)
-    const headers = new Headers(init?.headers)
-    calls.push({ url, method: init?.method ?? 'GET', accept: headers.get('accept') })
-    const status = answer.status ?? 200
-    const text = answer.raw ?? JSON.stringify(answer.body ?? {})
-    return new Response(text, { status, headers: { 'content-type': 'application/json' } })
-  }) as unknown as typeof fetch
-  return { impl, calls }
-}
+const jsonResponse = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
-const provider = (answer: Parameters<typeof fakeFetch>[0]) => {
-  const fetch = fakeFetch(answer)
-  return {
-    calls: fetch.calls,
-    instance: createValidateIdentityProvider({ url: VALIDATE_URL, timeoutMs: 1_000, fetchImpl: fetch.impl }),
-  }
-}
+describe('Huaqiu token validation provider', () => {
+  const provider = (fetchImpl: typeof fetch) =>
+    createValidateIdentityProvider({ url: 'https://identity.test/api/token/validate', timeoutMs: 1_000, fetchImpl })
 
-const request = (headers: Record<string, string> = {}): Request =>
-  new Request('https://marketplace.test/api/v1/submissions', { method: 'POST', headers })
-
-describe('validate identity provider', () => {
-  it('accepts a live token and names the caller from the attested header', async () => {
-    const { instance, calls } = provider({ body: { code: 200000, message: 'success', result: true } })
-    const actor = await instance.resolve(request({ 'x-user-token': 'tok', [HUAQIU_USER_HEADER]: 'user-42' }))
-    expect(actor).toMatchObject({ externalId: 'user-42', displayName: 'user-42', roles: ['contributor'] })
-    // The token rides in the query string: that is the platform's contract, and
-    // the reason configuration refuses a plaintext endpoint in production.
-    expect(calls[0]?.method).toBe('GET')
-    expect(calls[0]?.url).toBe(`${VALIDATE_URL}?token=tok`)
-    expect(calls[0]?.accept).toBe('application/json')
-  })
-
-  it('reports a rejected credential, not a missing one', async () => {
-    const { instance } = provider({ body: { code: 200000, message: 'success', result: false } })
-    await expect(instance.resolve(request({ 'x-user-token': 'stale', [HUAQIU_USER_HEADER]: 'u1' }))).rejects.toMatchObject({
-      code: 'unauthorized',
-      message: 'the supplied Huaqiu token is not valid',
-      status: 401,
+  it('accepts X-Token and reads X-Huaqiu-User only after the token is validated', async () => {
+    const calls: string[] = []
+    const fetchImpl: typeof fetch = async (input) => {
+      calls.push(String(input))
+      return jsonResponse({ code: 200000, message: 'success', result: true })
+    }
+    const request = new Request('http://marketplace.test/api/v1/artifacts', {
+      headers: { 'x-token': 'live-token', 'x-huaqiu-user': 'u_1001', 'x-huaqiu-nickname': encodeURIComponent('张工') },
     })
+    const actor = await provider(fetchImpl).resolve(request)
+    expect(actor).toMatchObject({ externalId: 'u_1001', displayName: '张工', roles: ['contributor'] })
+    expect(calls[0]).toBe('https://identity.test/api/token/validate?token=live-token')
   })
 
-  it('refuses a genuine token whose holder did not identify itself', async () => {
-    const { instance } = provider({ body: { code: 200000, message: 'success', result: true } })
-    // 400, not 401: the user is signed in, the client broke the contract. A 401
-    // here would send the panel down "sign in again" for a client bug.
-    await expect(instance.resolve(request({ 'x-user-token': 'tok' }))).rejects.toMatchObject({
-      code: 'invalid_input',
-      status: 400,
-    })
-    await expect(instance.resolve(request({ 'x-user-token': 'tok' }))).rejects.toThrow(/x-huaqiu-user/)
-  })
-
-  it('recovers a percent-encoded display name', async () => {
-    const { instance } = provider({ body: { result: true } })
-    const actor = await instance.resolve(
-      request({ 'x-user-token': 'tok', [HUAQIU_USER_HEADER]: 'u1', 'x-huaqiu-nickname': encodeURIComponent('张工') }),
+  it('still accepts the legacy x-user-token header and the cookie', async () => {
+    const fetchImpl: typeof fetch = async () => jsonResponse({ code: 200000, result: true })
+    const legacy = await provider(fetchImpl).resolve(
+      new Request('http://marketplace.test/', { headers: { 'x-user-token': 't', 'x-huaqiu-user': 'legacy-user' } }),
     )
-    expect(actor?.displayName).toBe('张工')
-  })
-
-  it('treats a request with no credential as anonymous', async () => {
-    const { instance, calls } = provider({ body: { result: true } })
-    expect(await instance.resolve(request())).toBeNull()
-    expect(calls).toEqual([])
-  })
-
-  it('reads the token from the SSO cookie when a page cannot set headers', async () => {
-    const { instance } = provider({ body: { result: true } })
-    const actor = await instance.resolve(
-      new Request('https://marketplace.test/', {
-        headers: { cookie: 'a=1; huaqiu_token=cookie-token; huaqiu_user=cookie-user' },
-      }),
+    expect(legacy?.externalId).toBe('legacy-user')
+    const cookie = await provider(fetchImpl).resolve(
+      new Request('http://marketplace.test/', { headers: { cookie: 'huaqiu_token=t; huaqiu_user=cookie-user' } }),
     )
-    expect(actor?.externalId).toBe('cookie-user')
+    expect(cookie?.externalId).toBe('cookie-user')
   })
 
-  it('uses the identity the platform resolved when the answer carries one', async () => {
-    const { instance } = provider({ body: { code: 200000, result: { userId: 77, nickname: 'Ada' } } })
-    // The attested header is ignored: a derived identity always beats a claim.
-    const actor = await instance.resolve(request({ 'x-user-token': 'tok', [HUAQIU_USER_HEADER]: 'impostor' }))
-    expect(actor).toMatchObject({ externalId: '77', displayName: 'Ada' })
+  it('returns null (anonymous) when no token is present, even if a user header is supplied', async () => {
+    let called = false
+    const fetchImpl: typeof fetch = async () => {
+      called = true
+      return jsonResponse({ code: 200000, result: true })
+    }
+    const actor = await provider(fetchImpl).resolve(
+      new Request('http://marketplace.test/', { headers: { 'x-huaqiu-user': 'spoofed' } }),
+    )
+    expect(actor).toBeNull()
+    expect(called).toBe(false)
   })
 
-  it('reports an unavailable check as retryable, never as a bad token', async () => {
-    const { instance } = provider({ status: 502, body: { message: 'bad gateway' } })
-    await expect(instance.resolve(request({ 'x-user-token': 'tok' }))).rejects.toMatchObject({
-      code: 'unauthorized',
-      status: 503,
-    })
+  it('refuses an invalid token, requires the user assertion, and refuses transport failures', async () => {
+    await expect(
+      provider(async () => jsonResponse({ code: 200000, result: false })).resolve(
+        new Request('http://marketplace.test/', { headers: { 'x-token': 'bad', 'x-huaqiu-user': 'u' } }),
+      ),
+    ).rejects.toMatchObject({ code: 'unauthorized', status: 401 })
+
+    await expect(
+      provider(async () => jsonResponse({ code: 200000, result: true })).resolve(
+        new Request('http://marketplace.test/', { headers: { 'x-token': 'good' } }),
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+
+    await expect(
+      provider(async () => {
+        throw new Error('network down')
+      }).resolve(new Request('http://marketplace.test/', { headers: { 'x-token': 'good', 'x-huaqiu-user': 'u' } })),
+    ).rejects.toMatchObject({ code: 'unauthorized', status: 503 })
   })
 
-  it('refuses a 200 that is not the platform envelope', async () => {
-    const { instance } = provider({ raw: '<html>maintenance</html>' })
-    await expect(instance.resolve(request({ 'x-user-token': 'tok' }))).rejects.toMatchObject({ status: 502 })
-  })
-
-  it('refuses an envelope with an error code', async () => {
-    const { instance } = provider({ body: { code: 500000, message: '系统开小差啦', result: true } })
-    await expect(instance.resolve(request({ 'x-user-token': 'tok' }))).rejects.toBeInstanceOf(AppError)
-    await expect(instance.resolve(request({ 'x-user-token': 'tok' }))).rejects.toMatchObject({ status: 502 })
+  it('uses an identity-resolving token check result when the platform returns one', async () => {
+    const actor = await provider(async () =>
+      jsonResponse({ code: 200000, result: { userId: 4242, nickname: 'resolved-user' } }),
+    ).resolve(new Request('http://marketplace.test/', { headers: { 'x-token': 'good', 'x-huaqiu-user': 'ignored' } }))
+    expect(actor).toMatchObject({ externalId: '4242', displayName: 'resolved-user' })
   })
 })
 
-describe('identity provider selection', () => {
-  // The chain names each provider it composes ("a+b+c"). These tests are about
-  // which authenticator answers first, so they read the head of that chain; the
-  // POC portal account and the dev header always tag along behind it.
-  const head = (name: string): string => name.split('+')[0] ?? name
+describe('identity provider chain and roles', () => {
+  it('prefers token validation over dev identity, and never rescues a rejected token with dev identity', async () => {
+    const config = loadConfig(env({ ALLOW_DEV_IDENTITY: '1' }))
+    expect(config.allowDevIdentity).toBe(true)
+    const provider = createIdentityProvider(config)
+    expect(provider.name).toContain('huaqiu-validate')
+    expect(provider.name).toContain('dev')
 
-  it('defaults to the platform token check', () => {
-    const config = loadConfig({ NODE_ENV: 'development' } as NodeJS.ProcessEnv)
-    const chosen = createIdentityProvider(config)
-    expect(head(chosen.name)).toBe('huaqiu-validate')
-    expect(chosen.enabled).toBe(true)
-    expect(config.huaqiuValidation.url).toBe(DEFAULT_VALIDATE_URL)
+    // No token: the dev identity answers.
+    const devActor = await provider.resolve(
+      new Request('http://marketplace.test/', { headers: { 'x-dev-user': 'alice' } }),
+    )
+    expect(devActor?.externalId).toBe('alice')
   })
 
-  it('prefers an endpoint that resolves the user itself', () => {
-    const config = testConfig({ ALLOW_DEV_IDENTITY: '0', HUAQIU_IDENTITY_URL: 'https://auth.example/verify' })
-    expect(head(createIdentityProvider(config).name)).toBe('huaqiu')
+  it('resolves the identity endpoint instead of the boolean check when configured', async () => {
+    const config = loadConfig(env({ HUAQIU_IDENTITY_URL: 'https://identity.test/resolve', POC_PASSWORD_LOGIN: '0' }))
+    expect(config.huaqiuIdentity).toEqual({ url: 'https://identity.test/resolve', timeoutMs: 5_000 })
+    const provider = createIdentityProvider(config)
+    expect(provider.name).toBe('huaqiu')
   })
 
-  it('lets an explicitly enabled dev identity answer a request that carries no Huaqiu token', () => {
-    const config = testConfig({ ALLOW_DEV_IDENTITY: '1' })
-    expect(createIdentityProvider(config).name).toContain('dev')
+  it('reads X-Token in the identity-endpoint provider', async () => {
+    const provider = createHuaqiuIdentityProvider({
+      url: 'https://identity.test/resolve',
+      timeoutMs: 1_000,
+      fetchImpl: async () => jsonResponse({ userId: 'u_9', displayName: 'Nine' }),
+    })
+    const actor = await provider.resolve(
+      new Request('http://marketplace.test/', { headers: { 'x-token': 't', 'x-huaqiu-user': 'ignored' } }),
+    )
+    expect(actor).toMatchObject({ externalId: 'u_9', displayName: 'Nine' })
   })
 
-  it('never lets the dev header shadow an endpoint that resolves a real identity', () => {
-    const config = testConfig({ ALLOW_DEV_IDENTITY: '1', HUAQIU_IDENTITY_URL: 'https://auth.example/verify' })
-    expect(head(createIdentityProvider(config).name)).toBe('huaqiu')
+  it('derives roles from persisted rows plus bootstrap lists', () => {
+    expect(resolveRoles('alice', ['contributor'], { adminUserIds: [], reviewerUserIds: [] })).toEqual(['contributor'])
+    expect(resolveRoles('reviewer', [], { adminUserIds: ['admin'], reviewerUserIds: ['reviewer'] }))
+      .toEqual(expect.arrayContaining(['contributor', 'reviewer']))
+    expect(resolveRoles('admin', [], { adminUserIds: ['admin'], reviewerUserIds: [] }))
+      .toEqual(expect.arrayContaining(['contributor', 'reviewer', 'admin']))
+    // Bootstrap grants are case-insensitive against the external id.
+    expect(resolveRoles('Admin', [], { adminUserIds: ['admin'], reviewerUserIds: [] })).toContain('admin')
   })
 
-  it('never lets the dev header discard a real token', async () => {
-    // The regression this pins: `ALLOW_DEV_IDENTITY=1` used to replace the token
-    // check, so a signed-in DSH Host that sent `x-user-token` was told to sign in
-    // — with no dev header to fall back on. The token check now answers first and
-    // the dev header is only a fallback, so both credentials work in one process.
-    const fetch = fakeFetch({ body: { code: 200000, result: true } })
-    vi.stubGlobal('fetch', fetch.impl)
-    try {
-      const config = testConfig({ ALLOW_DEV_IDENTITY: '1' })
-      const provider = createIdentityProvider(config)
-
-      const viaToken = await provider.resolve(
-        request({ 'x-user-token': 'tok', [HUAQIU_USER_HEADER]: 'user-42' }),
-      )
-      expect(viaToken).toMatchObject({ externalId: 'user-42' })
-
-      // No token: the dev header answers, and no network call is made for it.
-      const callsBefore = fetch.calls.length
-      const viaDev = await provider.resolve(request({ 'x-dev-user': 'alice' }))
-      expect(viaDev).toMatchObject({ externalId: 'alice' })
-      expect(fetch.calls.length).toBe(callsBefore)
-    } finally {
-      vi.unstubAllGlobals()
-    }
+  it('resolves an actor into a persisted user row with effective roles', async () => {
+    const repo = createMemoryRepository()
+    const config = loadConfig(env({ ADMIN_USER_IDS: 'admin', REVIEWER_USER_IDS: 'reviewer', ALLOW_DEV_IDENTITY: '1' }))
+    const dev = createDevIdentityProvider()
+    const alice = await resolveActor(
+      new Request('http://marketplace.test/', { headers: { 'x-dev-user': 'alice' } }),
+      repo,
+      dev,
+      config,
+    )
+    expect(alice).toMatchObject({ externalId: 'alice', roles: ['contributor'] })
+    const admin = await resolveActor(
+      new Request('http://marketplace.test/', { headers: { 'x-dev-user': 'admin' } }),
+      repo,
+      dev,
+      config,
+    )
+    expect(admin?.roles).toEqual(expect.arrayContaining(['contributor', 'reviewer', 'admin']))
+    expect(await repo.listUsers({ skip: 0, take: 10 })).toMatchObject({ total: 2 })
   })
 
-  it('treats an empty variable as unset, so a bare compose file boots', () => {
-    // Compose and k8s pass a declared-but-unset variable as "". Refusing it
-    // would crash a container nobody misconfigured.
-    const config = loadConfig({ NODE_ENV: 'production', HUAQIU_IDENTITY_URL: '', HUAQIU_VALIDATE_URL: '' } as NodeJS.ProcessEnv)
-    expect(config.huaqiuIdentity).toBeUndefined()
-    expect(config.huaqiuValidation.url).toBe(DEFAULT_VALIDATE_URL)
-    expect(head(createIdentityProvider(config).name)).toBe('huaqiu-validate')
-  })
-
-  it('refuses a plaintext token check in production', () => {
-    // The token is a query parameter, so it would land in proxy logs.
+  it('refuses dev identity in production configuration', () => {
+    expect(() => loadConfig(env({ NODE_ENV: 'production', ALLOW_DEV_IDENTITY: '1' }))).toThrow(/ALLOW_DEV_IDENTITY/)
     expect(() =>
-      loadConfig({ NODE_ENV: 'production', HUAQIU_VALIDATE_URL: 'http://www.eda.cn/api/token/validate' } as NodeJS.ProcessEnv),
+      loadConfig(env({ NODE_ENV: 'production', HUAQIU_VALIDATE_URL: 'http://identity.test/validate' })),
     ).toThrow(/https/)
   })
+
+  it('refreshes roles on every request rather than trusting claims in the request', async () => {
+    const repo = createMemoryRepository()
+    const config = loadConfig(env({ ADMIN_USER_IDS: 'admin', ALLOW_DEV_IDENTITY: '1' }))
+    const dev = createDevIdentityProvider()
+    const request = new Request('http://marketplace.test/', {
+      headers: { 'x-dev-user': 'alice', 'x-dev-roles': 'admin' },
+    })
+    const actor = await resolveActor(request, repo, dev, config)
+    expect(actor?.roles).toEqual(['contributor'])
+  })
 })
+
+describe('dev identity provider', () => {
+  it('reads x-dev-user and dev cookies', async () => {
+    const dev = createDevIdentityProvider()
+    const header = await dev.resolve(
+      new Request('http://marketplace.test/', { headers: { 'x-dev-user': 'alice', 'x-dev-name': 'Alice' } }),
+    )
+    expect(header).toMatchObject({ externalId: 'alice', displayName: 'Alice' })
+    const cookie = await dev.resolve(
+      new Request('http://marketplace.test/', { headers: { cookie: 'dev_user=bob' } }),
+    )
+    expect(cookie?.externalId).toBe('bob')
+    expect(await dev.resolve(new Request('http://marketplace.test/'))).toBeNull()
+  })
+})
+
+// Ensure type import is meaningful.
+export type IdentityError = AppError

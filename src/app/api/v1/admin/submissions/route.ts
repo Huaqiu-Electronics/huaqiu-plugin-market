@@ -1,5 +1,5 @@
 /**
- * `GET /api/v1/admin/submissions` — the review queue. Reviewer or admin only.
+ * `GET /api/v1/admin/submissions` — review queue (reviewer/admin).
  */
 import { submissionListQuerySchema } from '@/contracts'
 import { getServices } from '@/lib/container'

@@ -4,8 +4,14 @@ import { currentActor } from '@/lib/admin-session'
 import { getServices } from '@/lib/container'
 import { AppError } from '@/lib/errors'
 import { isReviewer } from '@/modules/identity/service'
-import { Empty, StatusBadge } from '@/app/(marketplace)/ui'
-import { approveSubmission, rejectSubmission } from '../../actions'
+import { Empty, StatusBadge, formatTimestamp } from '@/app/(marketplace)/ui'
+import {
+  approveSubmission,
+  rejectSubmission,
+  releaseReservationAction,
+  withdrawArtifactAction,
+  withdrawVersionAction,
+} from '../../actions'
 
 export const dynamic = 'force-dynamic'
 
@@ -21,10 +27,12 @@ export default async function AdminSubmissionDetailPage({
   if (!isReviewer(actor)) return <Empty>Sign in as a reviewer to use this page.</Empty>
 
   const { id } = await params
-  const submission = await getServices().submissions.get(id, actor).catch((error: unknown) => {
+  const services = getServices()
+  const submission = await services.review.getSubmission(id, actor).catch((error: unknown) => {
     if (error instanceof AppError && error.code === 'not_found') notFound()
     throw error
   })
+  const artifactRecord = await services.repository.getArtifactByTypeName(submission.type, submission.name)
   const query = await searchParams
   const error = typeof query.error === 'string' ? query.error : undefined
   const ok = typeof query.ok === 'string' ? query.ok : undefined
@@ -36,11 +44,12 @@ export default async function AdminSubmissionDetailPage({
         <Link href="/admin/submissions">← Submission queue</Link>
       </p>
       <h1>
-        {submission.pluginName ?? '(new identity)'} <span className="mono">{submission.version}</span>
+        {submission.displayName} <span className="badge">{submission.type}</span>{' '}
+        <span className="mono">{submission.version}</span>
       </h1>
       <p>
-        <StatusBadge status={submission.status} /> · submitted by {submission.submitter} on{' '}
-        {new Date(submission.submittedAt).toISOString().slice(0, 10)}
+        <StatusBadge status={submission.status} /> · {submission.name} · submitted{' '}
+        {formatTimestamp(submission.submittedAt)}
       </p>
 
       {error === undefined ? null : <div className="callout callout--warning">{error}</div>}
@@ -49,17 +58,25 @@ export default async function AdminSubmissionDetailPage({
       <div className="panel">
         <div className="panel__title">Artifact</div>
         <dl className="kv">
-          <dt>URL</dt>
-          <dd className="mono">{submission.artifact.url}</dd>
+          <dt>Upload</dt>
+          <dd className="mono">{submission.uploadId}</dd>
           <dt>SHA-512</dt>
           <dd className="mono">{submission.artifact.sha512}</dd>
           <dt>Size</dt>
           <dd>{submission.artifact.size} bytes</dd>
+          <dt>Category</dt>
+          <dd>{submission.categoryId}</dd>
+          <dt>License</dt>
+          <dd>{submission.licenseName ?? submission.license}</dd>
+          <dt>Short description</dt>
+          <dd>{submission.shortDescription}</dd>
+          <dt>Long description</dt>
+          <dd>{submission.longDescription ?? '—'}</dd>
           <dt>Release notes</dt>
           <dd>{submission.releaseNotes ?? '—'}</dd>
         </dl>
         <p className="muted">
-          The digest above was recomputed from the artifact bytes during submission; the client's
+          The digest above was recomputed from the artifact bytes during verification; the client&apos;s
           claim was only compared against it.
         </p>
         <p style={{ marginBottom: 0 }}>
@@ -100,6 +117,43 @@ export default async function AdminSubmissionDetailPage({
         <div className="callout">This submission is settled; its review history is below.</div>
       )}
 
+      {artifactRecord === null ? null : (
+        <div className="panel">
+          <div className="panel__title">Administrative actions</div>
+          {artifactRecord.status === 'active' ? (
+            <form action={withdrawArtifactAction} className="toolbar" style={{ marginBottom: 8 }}>
+              <input type="hidden" name="id" value={artifactRecord.id} />
+              <input type="hidden" name="submission" value={submission.id} />
+              <input name="reason" placeholder="Withdrawal reason (optional)" maxLength={4000} />
+              <button type="submit" className="danger">
+                Withdraw artifact
+              </button>
+            </form>
+          ) : (
+            <p className="muted">Artifact is withdrawn.</p>
+          )}
+          {submission.publishedAt === null && submission.status !== 'approved' ? (
+            <form action={releaseReservationAction} className="toolbar" style={{ marginBottom: 0 }}>
+              <input type="hidden" name="type" value={artifactRecord.type} />
+              <input type="hidden" name="name" value={artifactRecord.name} />
+              <input type="hidden" name="submission" value={submission.id} />
+              <button type="submit">Release name reservation</button>
+              <span className="muted">Only possible while no version was ever published.</span>
+            </form>
+          ) : (
+            <form action={withdrawVersionAction} className="toolbar" style={{ marginBottom: 0 }}>
+              <input type="hidden" name="id" value={artifactRecord.id} />
+              <input type="hidden" name="version" value={submission.version} />
+              <input type="hidden" name="submission" value={submission.id} />
+              <input name="reason" placeholder="Withdrawal reason (optional)" maxLength={4000} />
+              <button type="submit" className="danger">
+                Withdraw version {submission.version}
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
       <h2>Review history</h2>
       {submission.reviews.length === 0 ? (
         <Empty>No decision recorded yet.</Empty>
@@ -119,7 +173,7 @@ export default async function AdminSubmissionDetailPage({
                 <td>{review.decision}</td>
                 <td>{review.reviewer ?? '—'}</td>
                 <td>{review.comment ?? '—'}</td>
-                <td>{new Date(review.createdAt).toISOString().replace('T', ' ').slice(0, 16)}</td>
+                <td>{formatTimestamp(review.createdAt)}</td>
               </tr>
             ))}
           </tbody>

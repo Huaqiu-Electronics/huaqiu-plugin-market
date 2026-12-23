@@ -1,9 +1,9 @@
 /**
- * Test ZIP builder.
+ * Test ZIP builder (v2).
  *
  * Hand-written on purpose: the negative cases the marketplace must refuse —
- * traversal names, duplicates, symlinks, junk compression ratios — are exactly the
- * ones a well-behaved zip library refuses to produce.
+ * traversal names, duplicates, symlinks, junk compression ratios — are exactly
+ * the ones a well-behaved zip library refuses to produce.
  */
 
 const CRC_TABLE = (() => {
@@ -108,38 +108,123 @@ export function buildZip(entries: readonly ZipFixtureEntry[]): Buffer {
   return Buffer.concat([...locals, centralBytes, end])
 }
 
-/** A plugin package archive with the given manifest and optional extra files. */
-export function pluginZip(options: {
+export interface PluginZipOptions {
   readonly name: string
   readonly version: string
   readonly extra?: Record<string, string>
+  /** Put every entry (including `huaqiu-market.json`) under one wrapper dir. */
   readonly wrapper?: string
   readonly omitManifest?: boolean
+  readonly omitMarket?: boolean
+  /** `null` omits `dsh.bundle.patch` from package.json. */
   readonly manifestPatch?: string | null
-  /** Overrides the manifest's `engines.dsh`; defaults to the product range. */
-  readonly enginesDsh?: string
-}): Buffer {
-  const patchPath = options.manifestPatch === null ? undefined : (options.manifestPatch ?? 'cordis.patch.yml')
+  /** Overrides the manifest's `engines.dsh`; `null` omits engines entirely. */
+  readonly enginesDsh?: string | null
+  readonly marketPatch?: Record<string, unknown>
+  readonly manifestPatchFields?: Record<string, unknown>
+}
+
+/** A plugin package archive: `huaqiu-market.json` + root `package.json` + entry files. */
+export function pluginZip(options: PluginZipOptions): Buffer {
+  const patchPath =
+    options.manifestPatch === null ? undefined : (options.manifestPatch ?? 'cordis.patch.yml')
   const manifest: Record<string, unknown> = {
     name: options.name,
     version: options.version,
     description: 'Fixture plugin',
     type: 'module',
     main: './lib/index.mjs',
-    engines: { dsh: options.enginesDsh ?? '^0.2.2-rc.1' },
+    ...(options.enginesDsh === null ? {} : { engines: { dsh: options.enginesDsh ?? '^0.2.2-rc.1' } }),
     ...(patchPath === undefined ? {} : { dsh: { bundle: { patch: `./${patchPath}` } } }),
+    ...(options.manifestPatchFields ?? {}),
+  }
+  const market = {
+    schemaVersion: 1,
+    type: 'plugin',
+    name: options.name,
+    version: options.version,
+    ...(options.marketPatch ?? {}),
   }
   const prefix = options.wrapper === undefined ? '' : `${options.wrapper}/`
   const files: ZipFixtureEntry[] = []
+  if (options.omitMarket !== true) {
+    files.push({ name: `${prefix}huaqiu-market.json`, data: JSON.stringify(market) })
+  }
   if (options.omitManifest !== true) {
     files.push({ name: `${prefix}package.json`, data: JSON.stringify(manifest) })
   }
   files.push({ name: `${prefix}lib/index.mjs`, data: 'export function apply() {}\n' })
-  if (patchPath !== undefined) {
+  // `manifestPatch` overrides the declared patch path without including the file (missing-entry fixtures).
+  if (patchPath !== undefined && options.manifestPatch === undefined) {
     files.push({ name: `${prefix}${patchPath}`, data: "- insert:\n    - id: fixture\n      name: 'fixture'\n" })
   }
   for (const [path, data] of Object.entries(options.extra ?? {})) {
     files.push({ name: `${prefix}${path}`, data })
+  }
+  return buildZip(files)
+}
+
+export interface SkillZipOptions {
+  readonly name: string
+  readonly version: string
+  readonly description?: string
+  readonly directory?: string
+  /** Full SKILL.md content override (frontmatter included). */
+  readonly skillMd?: string
+  readonly extra?: Record<string, string>
+  /** Extra entries appended verbatim (unsafe-case fixtures). */
+  readonly rootExtra?: readonly ZipFixtureEntry[]
+  readonly omitSkillMd?: boolean
+  readonly omitMarket?: boolean
+  readonly wrapper?: string
+  readonly marketPatch?: Record<string, unknown>
+  /** Include YAML frontmatter; default true. `false` writes body only. */
+  readonly frontmatter?: boolean
+}
+
+/** A skill archive: `huaqiu-market.json` + `<name>/SKILL.md` (+ resources). */
+export function skillZip(options: SkillZipOptions): Buffer {
+  const directory = options.directory ?? options.name
+  const prefix = options.wrapper === undefined ? '' : `${options.wrapper}/`
+  const files: ZipFixtureEntry[] = []
+  const market = {
+    schemaVersion: 1,
+    type: 'skill',
+    name: options.name,
+    version: options.version,
+    ...(options.marketPatch ?? {}),
+  }
+  if (options.omitMarket !== true) {
+    files.push({ name: `${prefix}huaqiu-market.json`, data: JSON.stringify(market) })
+  }
+  if (options.omitSkillMd !== true) {
+    const skillMd =
+      options.skillMd ??
+      (options.frontmatter === false
+        ? `# ${options.name}\n\nInstructions for the fixture skill.\n`
+        : [
+            '---',
+            `name: ${options.name}`,
+            `description: ${options.description ?? 'A fixture skill used by the marketplace tests.'}`,
+            'whenToUse: When a test needs a skill',
+            'metadata:',
+            '  author: fixture',
+            '  version: 1',
+            'user-invocable: true',
+            '---',
+            '',
+            `# ${options.name}`,
+            '',
+            'Instructions for the fixture skill.',
+            '',
+          ].join('\n'))
+    files.push({ name: `${prefix}${directory}/SKILL.md`, data: skillMd })
+  }
+  for (const [path, data] of Object.entries(options.extra ?? {})) {
+    files.push({ name: `${prefix}${directory}/${path}`, data })
+  }
+  for (const entry of options.rootExtra ?? []) {
+    files.push({ ...entry, name: `${prefix}${entry.name}` })
   }
   return buildZip(files)
 }

@@ -56,7 +56,11 @@ export function createHuaqiuIdentityProvider(options: HuaqiuIdentityOptions): Id
     name: 'huaqiu',
     enabled: true,
     async resolve(request: Request): Promise<Actor | null> {
-      const token = (request.headers.get('x-user-token') ?? readCookie(request, 'huaqiu_token'))?.trim()
+      const token = (
+        request.headers.get('x-token') ??
+        request.headers.get('x-user-token') ??
+        readCookie(request, 'huaqiu_token')
+      )?.trim()
       if (token === undefined || token === '') return null
 
       const controller = new AbortController()

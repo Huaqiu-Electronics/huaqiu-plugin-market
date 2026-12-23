@@ -86,9 +86,13 @@ export interface ValidateIdentityOptions {
   readonly fetchImpl?: typeof fetch
 }
 
-/** The token on this request, from the header or the SSO cookie. */
+/**
+ * The token on this request, from the `X-Token` header (the v2 convention), the
+ * legacy `x-user-token` header, or the SSO cookie.
+ */
 function tokenOf(request: Request): string | undefined {
-  const value = request.headers.get('x-user-token') ?? readCookie(request, 'huaqiu_token')
+  const value =
+    request.headers.get('x-token') ?? request.headers.get('x-user-token') ?? readCookie(request, 'huaqiu_token')
   const trimmed = value?.trim()
   return trimmed === undefined || trimmed === '' ? undefined : trimmed
 }

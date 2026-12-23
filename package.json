@@ -2,7 +2,7 @@
   "name": "huaqiu-plugin-market",
   "version": "0.1.0",
   "private": true,
-  "description": "Huaqiu Plugin Market: catalog, submission and review service for DSH plugins.",
+  "description": "Huaqiu Plugin Market: catalog, upload, submission and review service for DSH plugins and skills.",
   "type": "module",
   "engines": {
     "node": ">=22"

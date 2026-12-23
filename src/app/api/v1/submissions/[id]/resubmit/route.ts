@@ -1,6 +1,7 @@
 /**
- * `POST /api/v1/submissions/:id/resubmit` — replace the artifact of a rejected
- * submission. The version identity stays; the bytes and digest are re-proved.
+ * `POST /api/v1/submissions/{id}/resubmit` — replace the artifact of a rejected
+ * submission. The submission id, identity and version stay; the bytes are
+ * re-verified and the review history is preserved.
  */
 import { resubmitSchema } from '@/contracts'
 import { getServices } from '@/lib/container'
@@ -19,6 +20,6 @@ export async function POST(
     spendSubmissionToken(actor, request, services)
     const { id } = await context.params
     const input = await readJson(request, resubmitSchema)
-    return json(await services.submissions.resubmit(id, input, actor))
+    return json(await services.artifacts.resubmitRejectedSubmission(decodeURIComponent(id), input, actor))
   })
 }

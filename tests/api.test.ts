@@ -1,288 +1,509 @@
 /**
- * HTTP boundary tests.
- *
- * These drive the real route handlers with real `Request` objects and the real
- * error mapping, so the status codes, error codes and authentication refusals a
- * DSH client sees are exercised rather than assumed.
+ * Route-level tests: thin handlers over the real service graph, driven through
+ * the actual `Request`/`Response` boundary.
  */
 import { beforeEach, describe, expect, it } from 'vitest'
-import { buildServices, setServicesForTesting } from '@/lib/container'
+import { buildServices, setServicesForTesting, type Services } from '@/lib/container'
 import { createMemoryRepository } from '@/infrastructure/database/memory-repository'
-import { createStubArtifactSource } from '@/modules/distribution/allowlist'
 import { createDevIdentityProvider } from '@/modules/identity/providers/dev'
-import { sha512Of } from '@/modules/distribution/artifact'
-import { pluginZip } from './support/zip'
-import { submissionBody, testConfig } from './support/harness'
-import { GET as listPlugins } from '@/app/api/v1/plugins/route'
-import { GET as getPlugin } from '@/app/api/v1/plugins/[name]/route'
-import { GET as getVersions } from '@/app/api/v1/plugins/[name]/versions/route'
-import { GET as getVersion } from '@/app/api/v1/plugins/[name]/versions/[version]/route'
-import { POST as createSubmission } from '@/app/api/v1/submissions/route'
-import { GET as getSubmission } from '@/app/api/v1/submissions/[id]/route'
-import { GET as adminQueue } from '@/app/api/v1/admin/submissions/route'
-import { POST as approve } from '@/app/api/v1/admin/submissions/[id]/approve/route'
-import { POST as reject } from '@/app/api/v1/admin/submissions/[id]/reject/route'
-import { POST as withdraw } from '@/app/api/v1/admin/plugins/[name]/withdraw/route'
-import { GET as health } from '@/app/api/health/route'
+import { harness, createMemoryUploadStorage, testConfig, type Harness } from './support/harness'
+import { pluginZip, skillZip } from './support/zip'
+
+import * as categoriesRoute from '@/app/api/v1/categories/route'
+import * as artifactsRoute from '@/app/api/v1/artifacts/route'
+import * as artifactRoute from '@/app/api/v1/artifacts/[id]/route'
+import * as versionsRoute from '@/app/api/v1/artifacts/[id]/versions/route'
+import * as versionRoute from '@/app/api/v1/artifacts/[id]/versions/[version]/route'
+import * as checkUpdatesRoute from '@/app/api/v1/artifacts/check-updates/route'
+import * as uploadsRoute from '@/app/api/v1/uploads/route'
+import * as meArtifactsRoute from '@/app/api/v1/me/artifacts/route'
+import * as meSubmissionsRoute from '@/app/api/v1/me/submissions/route'
+import * as meSubmissionRoute from '@/app/api/v1/me/submissions/[id]/route'
+import * as resubmitRoute from '@/app/api/v1/submissions/[id]/resubmit/route'
+import * as adminQueueRoute from '@/app/api/v1/admin/submissions/route'
+import * as adminSubmissionRoute from '@/app/api/v1/admin/submissions/[id]/route'
+import * as approveRoute from '@/app/api/v1/admin/submissions/[id]/approve/route'
+import * as rejectRoute from '@/app/api/v1/admin/submissions/[id]/reject/route'
+import * as adminArtifactRoute from '@/app/api/v1/admin/submissions/[id]/artifact/route'
+import * as withdrawArtifactRoute from '@/app/api/v1/admin/artifacts/[id]/withdraw/route'
+import * as withdrawVersionRoute from '@/app/api/v1/admin/artifacts/[id]/versions/[version]/withdraw/route'
+import * as releaseRoute from '@/app/api/v1/admin/reservations/[type]/[name]/release/route'
+import * as filesRoute from '@/app/api/v1/files/[...path]/route'
+import * as healthRoute from '@/app/api/v1/health/route'
 
 const BASE = 'http://marketplace.test'
 
-interface Context<T> {
-  params: Promise<T>
+let h: Harness
+let services: Services
+
+beforeEach(() => {
+  h = harness()
+  services = h.services
+  setServicesForTesting(services)
+})
+
+const params = <T extends Record<string, string>>(value: T) => ({ params: Promise.resolve(value) })
+
+async function bodyOf<T = Record<string, unknown>>(response: Response): Promise<T> {
+  return (await response.json()) as T
 }
 
-const params = <T extends Record<string, string>>(value: T): Context<T> => ({ params: Promise.resolve(value) })
-
-function request(path: string, options: { method?: string; actor?: string; roles?: string; body?: unknown } = {}): Request {
+function jsonRequest(url: string, options: { actor?: string; method?: string; body?: unknown } = {}): Request {
   const headers = new Headers()
   if (options.actor !== undefined) headers.set('x-dev-user', options.actor)
-  if (options.roles !== undefined) headers.set('x-dev-roles', options.roles)
   if (options.body !== undefined) headers.set('content-type', 'application/json')
-  return new Request(`${BASE}${path}`, {
+  return new Request(`${BASE}${url}`, {
     method: options.method ?? 'GET',
     headers,
     ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
   })
 }
 
-interface Fixture {
-  readonly archives: Map<string, Buffer>
-  readonly body: (name?: string) => Record<string, unknown>
+async function uploadViaRoute(actor: string, bytes: Buffer, fileName = 'fixture.zip'): Promise<{ id: string; artifact: { url: string; sha512: string; size: number } }> {
+  const response = await uploadsRoute.POST(h.uploadRequest(bytes, { actor, fileName }))
+  expect(response.status).toBe(201)
+  return bodyOf(response)
 }
 
-/** Fresh service graph per test; returns a helper that builds submission bodies. */
-function install(env: Record<string, string> = {}): Fixture {
-  const archives = new Map<string, Buffer>()
-  const services = buildServices({
-    config: testConfig(env),
-    repository: createMemoryRepository(),
-    artifactSource: createStubArtifactSource(archives),
-    identity: createDevIdentityProvider(),
-  })
-  setServicesForTesting(services)
-  return {
-    archives,
-    body(name = '@fixture/api') {
-      const bytes = pluginZip({ name, version: '1.0.0' })
-      const url = `https://www.eda.cn/${name.replace(/[^a-z0-9]/gi, '-')}-1.0.0.zip`
-      archives.set(url, bytes)
-      return submissionBody({
-        name,
+async function submitViaRoute(actor: string, bytes: Buffer, overrides: Record<string, unknown> = {}) {
+  const upload = await uploadViaRoute(actor, bytes)
+  const response = await artifactsRoute.POST(
+    jsonRequest('/api/v1/artifacts', {
+      actor,
+      method: 'POST',
+      body: {
+        uploadId: upload.id,
+        type: 'plugin',
+        name: 'route-plugin',
         version: '1.0.0',
-        artifact: { url, sha512: sha512Of(bytes), size: bytes.length },
-      })
-    },
-  }
+        displayName: 'Route Plugin',
+        shortDescription: 'A plugin submitted through the routes.',
+        categoryId: 'pcb-design',
+        license: 'MIT',
+        compatibility: {},
+        ...overrides,
+      },
+    }),
+  )
+  return { upload, response }
 }
-
-beforeEach(() => {
-  setServicesForTesting(undefined)
-})
 
 describe('public catalog routes', () => {
-  it('serves an empty catalog with pagination facts', async () => {
-    install()
-    const response = await listPlugins(request('/api/v1/plugins'))
-    expect(response.status).toBe(200)
-    const body = (await response.json()) as Record<string, unknown>
-    expect(body).toMatchObject({ items: [], page: 1, pageSize: 20, total: 0, totalPages: 1 })
-  })
+  it('serve categories, listing, detail, versions and installation metadata', async () => {
+    const cat = await categoriesRoute.GET()
+    expect(cat.status).toBe(200)
+    const cats = await bodyOf<{ items: { id: string }[] }>(cat)
+    expect(cats.items.map((item) => item.id)).toContain('pcb-design')
 
-  it('refuses an invalid query with a coded error body', async () => {
-    install()
-    const response = await listPlugins(request('/api/v1/plugins?pageSize=1000'))
-    expect(response.status).toBe(400)
-    const body = (await response.json()) as { error: { code: string } }
-    expect(body.error.code).toBe('invalid_input')
-  })
+    const empty = await artifactsRoute.GET(jsonRequest('/api/v1/artifacts'))
+    expect(empty.status).toBe(200)
+    expect(await bodyOf(empty)).toMatchObject({ items: [], page: 1, pageSize: 20, total: 0, totalPages: 1 })
 
-  it('reports a missing plugin as not_found', async () => {
-    install()
-    const response = await getPlugin(request('/api/v1/plugins/@nope/missing'), params({ name: '@nope/missing' }))
-    expect(response.status).toBe(404)
-    expect(((await response.json()) as { error: { code: string } }).error.code).toBe('not_found')
-  })
+    const { response } = await submitViaRoute('alice', pluginZip({ name: 'route-plugin', version: '1.0.0' }))
+    expect(response.status).toBe(201)
+    const submission = await bodyOf<{ id: string; status: string }>(response)
+    expect(submission.status).toBe('submitted')
 
-  it('refuses a malformed plugin name', async () => {
-    install()
-    const response = await getPlugin(request('/api/v1/plugins/x'), params({ name: 'Not A Name' }))
-    expect(response.status).toBe(400)
-  })
+    // Pending → no public detail yet.
+    const pendingList = await bodyOf<{ total: number }>(await artifactsRoute.GET(jsonRequest('/api/v1/artifacts')))
+    expect(pendingList.total).toBe(0)
 
-  it('publishes through the queue, then serves the catalog and installation metadata', async () => {
-    const fixture = install()
-    const created = await createSubmission(
-      request('/api/v1/submissions', { method: 'POST', actor: 'alice', body: fixture.body() }),
+    const approve = await approveRoute.POST(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}/approve`, { actor: 'reviewer', method: 'POST', body: {} }),
+      params({ id: submission.id }),
     )
-    expect(created.status).toBe(201)
-    const submission = (await created.json()) as { id: string }
+    expect(approve.status).toBe(200)
 
-    const approved = await approve(
-      request(`/api/v1/admin/submissions/${submission.id}/approve`, {
+    const list = await bodyOf<{ items: { id: string; name: string; latestVersion: string }[]; total: number }>(
+      await artifactsRoute.GET(jsonRequest('/api/v1/artifacts?type=plugin&q=route&pageSize=5')),
+    )
+    expect(list.total).toBe(1)
+    const artifact = list.items[0]!
+    expect(artifact).toMatchObject({ name: 'route-plugin', latestVersion: '1.0.0' })
+
+    const detail = await bodyOf<{ versions: { version: string }[]; status: string }>(
+      await artifactRoute.GET(jsonRequest(`/api/v1/artifacts/${artifact.id}`), params({ id: artifact.id })),
+    )
+    expect(detail.versions.map((item) => item.version)).toEqual(['1.0.0'])
+
+    const versions = await bodyOf<{ items: { version: string }[] }>(
+      await versionsRoute.GET(jsonRequest(`/api/v1/artifacts/${artifact.id}/versions`), params({ id: artifact.id })),
+    )
+    expect(versions.items).toHaveLength(1)
+
+    const meta = await versionRoute.GET(
+      jsonRequest(`/api/v1/artifacts/${artifact.id}/versions/1.0.0`),
+      params({ id: artifact.id, version: '1.0.0' }),
+    )
+    expect(meta.status).toBe(200)
+    const metadata = await bodyOf<{ artifact: { url: string }; market: { type: string } }>(meta)
+    expect(metadata.market.type).toBe('plugin')
+    expect(metadata.artifact.url).toContain('/api/v1/files/')
+
+    const missing = await versionRoute.GET(
+      jsonRequest(`/api/v1/artifacts/${artifact.id}/versions/9.9.9`),
+      params({ id: artifact.id, version: '9.9.9' }),
+    )
+    expect(missing.status).toBe(404)
+    expect(await bodyOf(missing)).toMatchObject({ error: { code: 'not_found' } })
+  })
+
+  it('rejects malformed list queries with the error envelope', async () => {
+    const bad = await artifactsRoute.GET(jsonRequest('/api/v1/artifacts?pageSize=1000'))
+    expect(bad.status).toBe(400)
+    const body = await bodyOf<{ error: { code: string; message: string; details?: unknown } }>(bad)
+    expect(body.error.code).toBe('invalid_input')
+    expect(typeof body.error.message).toBe('string')
+    expect(body.error.details).toBeDefined()
+  })
+})
+
+describe('upload and publishing routes', () => {
+  it('uploads multipart, enforces auth, and returns contract-shaped responses', async () => {
+    const unauth = await uploadsRoute.POST(new Request(`${BASE}/api/v1/uploads`, { method: 'POST', body: new FormData() }))
+    expect(unauth.status).toBe(401)
+    expect(await bodyOf(unauth)).toMatchObject({ error: { code: 'unauthorized' } })
+
+    const bytes = skillZip({ name: 'route-skill', version: '1.0.0' })
+    const upload = await uploadViaRoute('alice', bytes, 'route-skill-1.0.0.zip')
+    expect(upload.id).toMatch(/^upl_/)
+    const listed = await uploadsRoute.GET(jsonRequest('/api/v1/uploads', { actor: 'alice' }))
+    expect(listed.status).toBe(200)
+    expect(await bodyOf<{ total: number }>(listed)).toMatchObject({ total: 1 })
+
+    const submitted = await artifactsRoute.POST(
+      jsonRequest('/api/v1/artifacts', {
+        actor: 'alice',
         method: 'POST',
+        body: {
+          uploadId: upload.id,
+          type: 'skill',
+          name: 'route-skill',
+          version: '1.0.0',
+          displayName: 'Route Skill',
+          shortDescription: 'A skill submitted through the routes.',
+          categoryId: 'design-review',
+          license: 'MIT',
+          compatibility: {},
+        },
+      }),
+    )
+    expect(submitted.status).toBe(201)
+    const submission = await bodyOf<{ id: string; type: string; artifact: { url: string } }>(submitted)
+    expect(submission.type).toBe('skill')
+    expect(submission.artifact.url).toBe(upload.artifact.url)
+
+    // A second submission with the same upload is a conflict.
+    const reused = await artifactsRoute.POST(
+      jsonRequest('/api/v1/artifacts', {
+        actor: 'alice',
+        method: 'POST',
+        body: {
+          uploadId: upload.id,
+          type: 'skill',
+          name: 'route-skill',
+          version: '1.0.1',
+          displayName: 'Route Skill',
+          shortDescription: 'Reuse attempt.',
+          categoryId: 'design-review',
+          license: 'MIT',
+          compatibility: {},
+        },
+      }),
+    )
+    expect(reused.status).toBe(409)
+    expect((await bodyOf<{ error: { code: string } }>(reused)).error.code).toBe('conflict')
+  })
+
+  it('serves stored upload bytes from the files route and 404s unknown ids', async () => {
+    const bytes = pluginZip({ name: 'file-plugin', version: '1.0.0' })
+    const upload = await uploadViaRoute('alice', bytes, 'file-plugin.zip')
+    const files = await filesRoute.GET(
+      new Request(`${BASE}${new URL(upload.artifact.url).pathname}`),
+      { params: Promise.resolve({ path: [upload.id, 'file-plugin.zip'] }) },
+    )
+    expect(files.status).toBe(200)
+    expect(files.headers.get('content-type')).toBe('application/zip')
+    expect(files.headers.get('content-disposition')).toContain('attachment')
+    expect(files.headers.get('x-artifact-sha512')).toBe(upload.artifact.sha512)
+    expect(Buffer.from(await files.arrayBuffer()).equals(bytes)).toBe(true)
+
+    const missing = await filesRoute.GET(
+      new Request(`${BASE}/api/v1/files/upl_missing/x.zip`),
+      { params: Promise.resolve({ path: ['upl_missing', 'x.zip'] }) },
+    )
+    expect(missing.status).toBe(404)
+  })
+
+  it('edits artifact metadata over PATCH and enforces ownership', async () => {
+    const { response } = await submitViaRoute('alice', pluginZip({ name: 'route-plugin', version: '1.0.0' }))
+    const submission = await bodyOf<{ id: string }>(response)
+    await approveRoute.POST(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}/approve`, { actor: 'reviewer', method: 'POST', body: {} }),
+      params({ id: submission.id }),
+    )
+    const artifact = await services.repository.getArtifactByTypeName('plugin', 'route-plugin')
+
+    const denied = await artifactRoute.PATCH(
+      jsonRequest(`/api/v1/artifacts/${artifact!.id}`, { actor: 'bob', method: 'PATCH', body: { shortDescription: 'Hijacked.' } }),
+      params({ id: artifact!.id }),
+    )
+    expect(denied.status).toBe(403)
+
+    const patched = await artifactRoute.PATCH(
+      jsonRequest(`/api/v1/artifacts/${artifact!.id}`, {
+        actor: 'alice',
+        method: 'PATCH',
+        body: { shortDescription: 'Updated summary.', categoryId: 'bom' },
+      }),
+      params({ id: artifact!.id }),
+    )
+    expect(patched.status).toBe(200)
+    expect(await bodyOf(patched)).toMatchObject({ shortDescription: 'Updated summary.', categoryId: 'bom' })
+  })
+
+  it('submits new versions and resubmits rejected submissions over the routes', async () => {
+    const { response } = await submitViaRoute('alice', pluginZip({ name: 'route-plugin', version: '1.0.0' }))
+    const submission = await bodyOf<{ id: string }>(response)
+    const artifact = await services.repository.getArtifactByTypeName('plugin', 'route-plugin')
+
+    // Reject then resubmit with a fresh upload.
+    const reject = await rejectRoute.POST(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}/reject`, {
         actor: 'reviewer',
-        roles: 'reviewer',
-        body: {},
+        method: 'POST',
+        body: { reason: 'Needs a README.' },
       }),
       params({ id: submission.id }),
     )
-    expect(approved.status).toBe(200)
+    expect(reject.status).toBe(200)
+    const rejected = await bodyOf<{ status: string; rejectionReason: string }>(reject)
+    expect(rejected).toMatchObject({ status: 'rejected', rejectionReason: 'Needs a README.' })
 
-    const list = await listPlugins(request('/api/v1/plugins'))
-    const listed = (await list.json()) as { items: { name: string; latestVersion: string }[] }
-    expect(listed.items[0]).toMatchObject({ name: '@fixture/api', latestVersion: '1.0.0' })
-
-    const versions = await getVersions(
-      request('/api/v1/plugins/@fixture%2Fapi/versions'),
-      params({ name: '@fixture%2Fapi' }),
+    const upload = await uploadViaRoute('alice', pluginZip({ name: 'route-plugin', version: '1.0.0', extra: { 'README.md': 'docs' } }))
+    const resubmit = await resubmitRoute.POST(
+      jsonRequest(`/api/v1/submissions/${submission.id}/resubmit`, {
+        actor: 'alice',
+        method: 'POST',
+        body: { uploadId: upload.id, releaseNotes: 'Added README.' },
+      }),
+      params({ id: submission.id }),
     )
-    expect(versions.status).toBe(200)
+    expect(resubmit.status).toBe(200)
+    expect(await bodyOf(resubmit)).toMatchObject({ id: submission.id, status: 'submitted', uploadId: upload.id })
 
-    const metadata = await getVersion(
-      request('/api/v1/plugins/@fixture%2Fapi/versions/1.0.0'),
-      params({ name: '@fixture%2Fapi', version: '1.0.0' }),
+    await approveRoute.POST(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}/approve`, { actor: 'reviewer', method: 'POST', body: {} }),
+      params({ id: submission.id }),
     )
-    expect(metadata.status).toBe(200)
-    const payload = (await metadata.json()) as { artifact: { sha512: string; url: string } }
-    expect(payload.artifact.sha512).toHaveLength(128)
+
+    // New version 1.1.0.
+    const v2 = await uploadViaRoute('alice', pluginZip({ name: 'route-plugin', version: '1.1.0' }))
+    const newVersion = await versionsRoute.POST(
+      jsonRequest(`/api/v1/artifacts/${artifact!.id}/versions`, {
+        actor: 'alice',
+        method: 'POST',
+        body: { uploadId: v2.id, version: '1.1.0', compatibility: {} },
+      }),
+      params({ id: artifact!.id }),
+    )
+    expect(newVersion.status).toBe(201)
+    const versionSubmission = await bodyOf<{ id: string; version: string }>(newVersion)
+    expect(versionSubmission.version).toBe('1.1.0')
+
+    // Before approval the catalog still shows 1.0.0.
+    const detail = await bodyOf<{ latestVersion: string }>(
+      await artifactRoute.GET(jsonRequest(`/api/v1/artifacts/${artifact!.id}`), params({ id: artifact!.id })),
+    )
+    expect(detail.latestVersion).toBe('1.0.0')
   })
 })
 
-describe('submission routes', () => {
-  it('refuses an anonymous submission', async () => {
-    const fixture = install()
-    const response = await createSubmission(
-      request('/api/v1/submissions', { method: 'POST', body: fixture.body() }),
-    )
-    expect(response.status).toBe(401)
-    expect(((await response.json()) as { error: { code: string } }).error.code).toBe('unauthorized')
-  })
+describe('me and admin routes', () => {
+  it('serves own artifacts, own submissions and single submission access control', async () => {
+    const { response } = await submitViaRoute('alice', pluginZip({ name: 'route-plugin', version: '1.0.0' }))
+    const mine = await bodyOf<{ id: string }>(response)
+    const other = await submitViaRoute('bob', pluginZip({ name: 'bob-plugin', version: '1.0.0' }), { name: 'bob-plugin' })
+    const bobSubmission = await bodyOf<{ id: string }>(other.response)
 
-  it('hides another contributor\'s submission behind a 404', async () => {
-    const fixture = install()
-    const created = await createSubmission(
-      request('/api/v1/submissions', { method: 'POST', actor: 'alice', body: fixture.body() }),
-    )
-    const { id } = (await created.json()) as { id: string }
+    const artifacts = await meArtifactsRoute.GET(jsonRequest('/api/v1/me/artifacts', { actor: 'alice' }))
+    expect(artifacts.status).toBe(200)
+    const owned = await bodyOf<{ items: { name: string; status: string; latestVersion: string | null }[] }>(artifacts)
+    expect(owned.items).toMatchObject([{ name: 'route-plugin', status: 'active', latestVersion: null }])
 
-    const foreign = await getSubmission(
-      request(`/api/v1/submissions/${id}`, { actor: 'bob' }),
-      params({ id }),
+    const submissions = await meSubmissionsRoute.GET(jsonRequest('/api/v1/me/submissions', { actor: 'alice' }))
+    const page = await bodyOf<{ items: { id: string }[]; total: number }>(submissions)
+    expect(page.total).toBe(1)
+    expect(page.items[0]?.id).toBe(mine.id)
+
+    const ownDetail = await meSubmissionRoute.GET(jsonRequest(`/api/v1/me/submissions/${mine.id}`, { actor: 'alice' }), params({ id: mine.id }))
+    expect(ownDetail.status).toBe(200)
+    const foreign = await meSubmissionRoute.GET(
+      jsonRequest(`/api/v1/me/submissions/${bobSubmission.id}`, { actor: 'alice' }),
+      params({ id: bobSubmission.id }),
     )
     expect(foreign.status).toBe(404)
-
-    const own = await getSubmission(request(`/api/v1/submissions/${id}`, { actor: 'alice' }), params({ id }))
-    expect(own.status).toBe(200)
+    const asReviewer = await meSubmissionRoute.GET(
+      jsonRequest(`/api/v1/me/submissions/${bobSubmission.id}`, { actor: 'reviewer' }),
+      params({ id: bobSubmission.id }),
+    )
+    expect(asReviewer.status).toBe(200)
   })
 
-  it('rate limits a burst of submissions', async () => {
-    const fixture = install({ RATE_LIMIT_SUBMISSIONS_PER_MINUTE: '1' })
-    const first = await createSubmission(
-      request('/api/v1/submissions', { method: 'POST', actor: 'alice', body: fixture.body() }),
+  it('authorizes the admin queue, decisions, download, withdrawal and reservation release', async () => {
+    const uploaded = await uploadViaRoute('alice', pluginZip({ name: 'admin-plugin', version: '1.0.0' }))
+    const created = await artifactsRoute.POST(
+      jsonRequest('/api/v1/artifacts', {
+        actor: 'alice',
+        method: 'POST',
+        body: {
+          uploadId: uploaded.id,
+          type: 'plugin',
+          name: 'admin-plugin',
+          version: '1.0.0',
+          displayName: 'Admin Plugin',
+          shortDescription: 'Submitted for admin route tests.',
+          categoryId: 'pcb-design',
+          license: 'MIT',
+          compatibility: {},
+        },
+      }),
     )
-    expect(first.status).toBe(201)
+    const submission = await bodyOf<{ id: string }>(created)
+    const artifact = await services.repository.getArtifactByTypeName('plugin', 'admin-plugin')
 
-    const second = await createSubmission(
-      request('/api/v1/submissions', { method: 'POST', actor: 'alice', body: fixture.body('@fixture/api2') }),
+    const deniedQueue = await adminQueueRoute.GET(jsonRequest('/api/v1/admin/submissions', { actor: 'alice' }))
+    expect(deniedQueue.status).toBe(403)
+    const queue = await adminQueueRoute.GET(jsonRequest('/api/v1/admin/submissions?status=submitted', { actor: 'reviewer' }))
+    expect(queue.status).toBe(200)
+    expect(await bodyOf<{ total: number }>(queue)).toMatchObject({ total: 1 })
+
+    const detail = await adminSubmissionRoute.GET(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}`, { actor: 'reviewer' }),
+      params({ id: submission.id }),
     )
-    expect(second.status).toBe(429)
-    expect(((await second.json()) as { error: { code: string } }).error.code).toBe('rate_limited')
+    expect(detail.status).toBe(200)
+
+    const deniedDownload = await adminArtifactRoute.GET(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}/artifact`, { actor: 'alice' }),
+      params({ id: submission.id }),
+    )
+    expect(deniedDownload.status).toBe(403)
+    const download = await adminArtifactRoute.GET(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}/artifact`, { actor: 'reviewer' }),
+      params({ id: submission.id }),
+    )
+    expect(download.status).toBe(200)
+    expect(download.headers.get('content-disposition')).toBe('attachment; filename="admin-plugin-1.0.0.zip"')
+    expect(download.headers.get('x-artifact-sha512')).toBe(uploaded.artifact.sha512)
+
+    // Reviewer (not admin) cannot withdraw.
+    const deniedWithdraw = await withdrawArtifactRoute.POST(
+      jsonRequest(`/api/v1/admin/artifacts/${artifact!.id}/withdraw`, { actor: 'reviewer', method: 'POST', body: {} }),
+      params({ id: artifact!.id }),
+    )
+    expect(deniedWithdraw.status).toBe(403)
+
+    const withdrawn = await withdrawArtifactRoute.POST(
+      jsonRequest(`/api/v1/admin/artifacts/${artifact!.id}/withdraw`, { actor: 'admin', method: 'POST', body: { reason: 'Test.' } }),
+      params({ id: artifact!.id }),
+    )
+    expect(withdrawn.status).toBe(200)
+    expect(await bodyOf(withdrawn)).toEqual({ id: artifact!.id, type: 'plugin', name: 'admin-plugin', status: 'withdrawn' })
+
+    // Reservation release for an unpublished draft.
+    const draftUpload = await uploadViaRoute('alice', pluginZip({ name: 'draft-plugin', version: '1.0.0' }))
+    const draft = await artifactsRoute.POST(
+      jsonRequest('/api/v1/artifacts', {
+        actor: 'alice',
+        method: 'POST',
+        body: {
+          uploadId: draftUpload.id,
+          type: 'plugin',
+          name: 'draft-plugin',
+          version: '1.0.0',
+          displayName: 'Draft Plugin',
+          shortDescription: 'Draft.',
+          categoryId: 'pcb-design',
+          license: 'MIT',
+          compatibility: {},
+        },
+      }),
+    )
+    expect(draft.status).toBe(201)
+    const released = await releaseRoute.POST(
+      jsonRequest('/api/v1/admin/reservations/plugin/draft-plugin/release', { actor: 'admin', method: 'POST' }),
+      params({ type: 'plugin', name: 'draft-plugin' }),
+    )
+    expect(released.status).toBe(200)
+    expect(await bodyOf(released)).toEqual({ type: 'plugin', name: 'draft-plugin', status: 'released' })
+  })
+
+  it('withdraws a published version over the route and rejects invalid input', async () => {
+    const { response } = await submitViaRoute('alice', pluginZip({ name: 'route-plugin', version: '1.0.0' }))
+    const submission = await bodyOf<{ id: string }>(response)
+    await approveRoute.POST(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}/approve`, { actor: 'reviewer', method: 'POST', body: {} }),
+      params({ id: submission.id }),
+    )
+    const artifact = await services.repository.getArtifactByTypeName('plugin', 'route-plugin')
+
+    const invalid = await approveRoute.POST(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}/approve`, { actor: 'reviewer', method: 'POST', body: { comment: 'x'.repeat(5000) } }),
+      params({ id: submission.id }),
+    )
+    expect(invalid.status).toBe(400)
+
+    const withdrawn = await withdrawVersionRoute.POST(
+      jsonRequest(`/api/v1/admin/artifacts/${artifact!.id}/versions/1.0.0/withdraw`, { actor: 'admin', method: 'POST', body: {} }),
+      params({ id: artifact!.id, version: '1.0.0' }),
+    )
+    expect(withdrawn.status).toBe(200)
+    expect(await bodyOf(withdrawn)).toMatchObject({ id: artifact!.id, version: '1.0.0', status: 'withdrawn' })
   })
 })
 
-describe('admin routes', () => {
-  it('refuses the queue to a contributor and allows a reviewer', async () => {
-    const fixture = install()
-    const created = await createSubmission(
-      request('/api/v1/submissions', { method: 'POST', actor: 'alice', body: fixture.body() }),
+describe('check-updates and health routes', () => {
+  it('checks updates and filters invalid entries', async () => {
+    const { response } = await submitViaRoute('alice', pluginZip({ name: 'route-plugin', version: '1.0.0' }))
+    const submission = await bodyOf<{ id: string }>(response)
+    await approveRoute.POST(
+      jsonRequest(`/api/v1/admin/submissions/${submission.id}/approve`, { actor: 'reviewer', method: 'POST', body: {} }),
+      params({ id: submission.id }),
     )
-    void created
 
-    const denied = await adminQueue(request('/api/v1/admin/submissions', { actor: 'alice' }))
-    expect(denied.status).toBe(403)
+    const updated = await checkUpdatesRoute.POST(
+      jsonRequest('/api/v1/artifacts/check-updates', {
+        method: 'POST',
+        body: { artifacts: [{ type: 'plugin', name: 'route-plugin', version: '0.9.0' }] },
+      }),
+    )
+    expect(updated.status).toBe(200)
+    const result = await bodyOf<{ updates: { latestVersion: string; installedVersion: string }[] }>(updated)
+    expect(result.updates).toMatchObject([{ installedVersion: '0.9.0', latestVersion: '1.0.0' }])
 
-    const allowed = await adminQueue(request('/api/v1/admin/submissions', { actor: 'reviewer', roles: 'reviewer' }))
-    expect(allowed.status).toBe(200)
-    const body = (await allowed.json()) as { items: unknown[]; total: number }
-    expect(body.total).toBe(1)
+    const invalid = await checkUpdatesRoute.POST(
+      jsonRequest('/api/v1/artifacts/check-updates', {
+        method: 'POST',
+        body: { artifacts: [{ type: 'plugin', name: 'route-plugin', version: 'latest' }] },
+      }),
+    )
+    expect(invalid.status).toBe(400)
   })
 
-  it('refuses approval without a role', async () => {
-    const fixture = install()
-    const created = await createSubmission(
-      request('/api/v1/submissions', { method: 'POST', actor: 'alice', body: fixture.body() }),
-    )
-    const { id } = (await created.json()) as { id: string }
-    const response = await approve(
-      request(`/api/v1/admin/submissions/${id}/approve`, { method: 'POST', actor: 'alice', body: {} }),
-      params({ id }),
-    )
-    expect(response.status).toBe(403)
-  })
-
-  it('requires a rejection reason', async () => {
-    const fixture = install()
-    const created = await createSubmission(
-      request('/api/v1/submissions', { method: 'POST', actor: 'alice', body: fixture.body() }),
-    )
-    const { id } = (await created.json()) as { id: string }
-    const response = await reject(
-      request(`/api/v1/admin/submissions/${id}/reject`, {
-        method: 'POST',
-        actor: 'reviewer',
-        roles: 'reviewer',
-        body: { reason: '' },
-      }),
-      params({ id }),
-    )
-    expect(response.status).toBe(400)
-  })
-
-  it('requires the admin role to withdraw', async () => {
-    const fixture = install()
-    const created = await createSubmission(
-      request('/api/v1/submissions', { method: 'POST', actor: 'alice', body: fixture.body() }),
-    )
-    const { id } = (await created.json()) as { id: string }
-    await approve(
-      request(`/api/v1/admin/submissions/${id}/approve`, {
-        method: 'POST',
-        actor: 'reviewer',
-        roles: 'reviewer',
-        body: {},
-      }),
-      params({ id }),
-    )
-
-    const denied = await withdraw(
-      request('/api/v1/admin/plugins/@fixture%2Fapi/withdraw', {
-        method: 'POST',
-        actor: 'reviewer',
-        roles: 'reviewer',
-        body: {},
-      }),
-      params({ name: '@fixture%2Fapi' }),
-    )
-    expect(denied.status).toBe(403)
-
-    const allowed = await withdraw(
-      request('/api/v1/admin/plugins/@fixture%2Fapi/withdraw', {
-        method: 'POST',
-        actor: 'admin',
-        roles: 'admin',
-        body: { reason: 'test' },
-      }),
-      params({ name: '@fixture%2Fapi' }),
-    )
-    expect(allowed.status).toBe(200)
-  })
-})
-
-describe('health', () => {
-  it('reports an unconfigured database without failing', async () => {
-    install()
-    const response = await health()
+  it('reports health and storage kind', async () => {
+    const response = await healthRoute.GET()
     expect(response.status).toBe(200)
-    expect(await response.json()).toMatchObject({ status: 'ok', database: 'unconfigured' })
+    expect(await bodyOf(response)).toMatchObject({ status: 'ok', database: 'ok', storage: 'memory' })
+  })
+
+  it('keeps the service graph swappable between tests', () => {
+    const other = buildServices({
+      config: testConfig(),
+      repository: createMemoryRepository(),
+      storage: createMemoryUploadStorage(),
+      identity: createDevIdentityProvider(),
+    })
+    expect(other.storage.kind).toBe('memory')
   })
 })

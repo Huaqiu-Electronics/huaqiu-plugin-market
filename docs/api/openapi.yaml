@@ -1,17 +1,19 @@
 openapi: 3.1.0
 info:
   title: Huaqiu Plugin Market API
-  version: '1.0.0'
+  version: '2.0.0'
   description: |
-    Catalog, submission and review APIs for the Huaqiu Plugin Market.
+    Catalog, upload, submission and review APIs for the Huaqiu Plugin Market.
 
-    The DSH Plugin Manager consumes the catalog endpoints only. A published
-    version is immutable: its artifact URL, SHA-512 and size never change, so a
-    client can cache them and must re-fetch installation metadata before every
-    install.
+    Plugins and skills are first-class artifact types (`type: plugin | skill`)
+    sharing one identity space per type: `(type, name)`. A client uploads a ZIP
+    archive to `POST /api/v1/uploads`, then creates a submission (or a new
+    version) referencing the returned `uploadId`; the server re-reads the stored
+    bytes, re-verifies digest, archive safety and manifest claims, and records a
+    pending version. Approval publishes it; only approved versions of active
+    artifacts are visible through the catalog.
 
-    Only approved versions of active, public plugins are visible here. Pending,
-    rejected and withdrawn versions are indistinguishable from missing ones.
+    Mutating submission routes are rate limited per identity.
   contact:
     name: Huaqiu
     url: https://www.eda.cn
@@ -23,137 +25,81 @@ servers:
 
 tags:
   - name: catalog
+  - name: uploads
   - name: submissions
+  - name: me
   - name: administration
+  - name: files
+  - name: health
 
 security:
   - huaqiuToken: []
 
 paths:
-  /plugins:
+  /categories:
     get:
       tags: [catalog]
-      operationId: listPlugins
-      summary: List approved plugins
+      operationId: listCategories
+      summary: List enabled categories in display order
+      security: []
+      responses:
+        '200':
+          description: Enabled categories.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CategoryListResult' }
+
+  /artifacts:
+    get:
+      tags: [catalog]
+      operationId: listArtifacts
+      summary: List approved artifacts (plugins and skills)
       security: []
       parameters:
-        - name: page
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: type
           in: query
-          schema: { type: integer, minimum: 1, default: 1 }
-        - name: pageSize
-          in: query
-          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
-        - name: q
-          in: query
-          description: Case-insensitive match on name, display name or description.
-          schema: { type: string, maxLength: 200 }
+          schema: { type: string, enum: [all, plugin, skill], default: all }
         - name: category
           in: query
-          schema:
-            type: string
-            enum: [pcb, schematic, library, manufacturing, workflow, other]
+          description: Category id from `GET /categories`.
+          schema: { type: string }
+        - name: q
+          in: query
+          description: Case-insensitive match on name, display name or descriptions.
+          schema: { type: string, maxLength: 200 }
         - name: sort
           in: query
-          schema:
-            type: string
-            enum: [name, updated, created]
-            default: updated
+          schema: { type: string, enum: [name, updated, created], default: updated }
         - name: dsh
           in: query
-          description: Keep plugins whose latest approved version accepts this exact DSH version.
+          description: Keep artifacts whose latest approved version accepts this exact DSH version. Artifacts without a `dsh` requirement are never filtered out.
           schema: { type: string, example: 0.2.9 }
         - name: manager
           in: query
-          description: Keep plugins whose `minManagerVersion` is at most this version.
+          description: Keep artifacts whose latest approved version has `minManagerVersion <= manager`.
           schema: { type: string, example: 0.7.32 }
       responses:
         '200':
-          description: One page of approved plugins.
+          description: One page of approved artifacts.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/PluginListResult' }
+              schema: { $ref: '#/components/schemas/ArtifactListResult' }
         '400': { $ref: '#/components/responses/BadRequest' }
-
-  /plugins/{name}:
-    get:
-      tags: [catalog]
-      operationId: getPlugin
-      summary: Plugin metadata and approved versions
-      security: []
-      parameters:
-        - $ref: '#/components/parameters/PluginName'
-      responses:
-        '200':
-          description: The plugin detail.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/PluginDetail' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
-  /plugins/{name}/versions:
-    get:
-      tags: [catalog]
-      operationId: listVersions
-      summary: Approved versions of one plugin, newest first
-      security: []
-      parameters:
-        - $ref: '#/components/parameters/PluginName'
-      responses:
-        '200':
-          description: The approved versions.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/VersionListResult' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
-  /plugins/{name}/versions/{version}:
-    get:
-      tags: [catalog]
-      operationId: getInstallationMetadata
-      summary: Immutable installation metadata for one approved version
-      description: |
-        The only response a DSH client may install from: a catalog listing is not
-        installation authorization. Artifact URLs identify a version-specific
-        artifact; an unversioned "latest.zip" is never returned.
-      security: []
-      parameters:
-        - $ref: '#/components/parameters/PluginName'
-        - name: version
-          in: path
-          required: true
-          schema: { type: string, example: 1.0.0 }
-      responses:
-        '200':
-          description: Installation metadata.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/InstallationMetadata' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
-  /submissions:
     post:
       tags: [submissions]
-      operationId: createSubmission
-      summary: Submit an uploaded artifact for review
+      operationId: createArtifactSubmission
+      summary: Submit a new artifact from a verified upload
       description: |
-        The client uploads the ZIP to Datastream first and submits the returned URL
-        here. The server re-fetches the artifact, recomputes SHA-512, inspects the
-        archive and re-reads `package.json` before recording anything.
-
-        A submission does not publish a version. Approval is an administrative
-        decision.
-
-        Besides the token, the caller names itself in `x-huaqiu-user`: the Huaqiu
-        token check answers `result: boolean`, so authenticity and identity are
-        two separate facts. Omit it and the call fails with `400 invalid_input`
-        naming the header — never a 401, which would read as "signed out".
-      parameters:
-        - $ref: '#/components/parameters/HuaqiuUser'
+        Creates an `(type, name)` artifact reservation and a pending version.
+        The upload must be owned by the caller and not yet bound. The archive is
+        verified against the claimed type/name/version/manifest.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/CreateSubmissionInput' }
+            schema: { $ref: '#/components/schemas/CreateArtifactSubmissionInput' }
       responses:
         '201':
           description: The recorded submission.
@@ -163,16 +109,214 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/UnprocessableArtifact' }
         '429': { $ref: '#/components/responses/RateLimited' }
 
-  /submissions/{id}:
+  /artifacts/check-updates:
+    post:
+      tags: [catalog]
+      operationId: checkArtifactUpdates
+      summary: Latest approved version for each installed artifact identity
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckUpdatesInput' }
+      responses:
+        '200':
+          description: Artifacts with a strictly newer approved version.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckUpdatesResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /artifacts/{id}:
     get:
+      tags: [catalog]
+      operationId: getArtifact
+      summary: Artifact metadata and approved versions
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ArtifactId'
+      responses:
+        '200':
+          description: The artifact detail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArtifactDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
       tags: [submissions]
-      operationId: getSubmission
-      summary: Read one submission
-      description: The submitter may read their own submissions; reviewers and administrators may read all.
+      operationId: updateArtifactMetadata
+      summary: Edit editable artifact metadata
+      description: Owner or administrator only.
+      parameters:
+        - $ref: '#/components/parameters/ArtifactId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatchArtifactInput' }
+      responses:
+        '200':
+          description: The updated artifact detail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArtifactDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /artifacts/{id}/versions:
+    get:
+      tags: [catalog]
+      operationId: listArtifactVersions
+      summary: Approved versions of one artifact, newest first
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ArtifactId'
+      responses:
+        '200':
+          description: Approved versions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VersionListResult' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [submissions]
+      operationId: submitArtifactVersion
+      summary: Submit a new version for an existing artifact
+      description: Owner or administrator; version must be strictly greater than the latest published version.
+      parameters:
+        - $ref: '#/components/parameters/ArtifactId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateVersionInput' }
+      responses:
+        '201':
+          description: The recorded submission.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Submission' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableArtifact' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /artifacts/{id}/versions/{version}:
+    get:
+      tags: [catalog]
+      operationId: getInstallationMetadata
+      summary: Installation metadata for one approved version
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ArtifactId'
+        - $ref: '#/components/parameters/Version'
+      responses:
+        '200':
+          description: Installation metadata.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InstallationMetadata' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /uploads:
+    post:
+      tags: [uploads]
+      operationId: createUpload
+      summary: Upload an artifact ZIP for verification and storage
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: ZIP archive containing `huaqiu-market.json` at its root (or one wrapper directory).
+      responses:
+        '201':
+          description: Verified and stored upload.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413':
+          description: The upload exceeds `UPLOAD_MAX_BYTES`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/UnprocessableArtifact' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    get:
+      tags: [uploads]
+      operationId: listUploads
+      summary: The caller's uploads, newest first
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: One page of uploads.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadListResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /me/artifacts:
+    get:
+      tags: [me]
+      operationId: listMyArtifacts
+      summary: Artifacts owned by the caller
+      responses:
+        '200':
+          description: Owned artifacts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OwnedArtifactList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /me/submissions:
+    get:
+      tags: [me]
+      operationId: listMySubmissions
+      summary: Submissions created by the caller
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/SubmissionStatus' }
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: One page of submissions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmissionListResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /me/submissions/{id}:
+    get:
+      tags: [me]
+      operationId: getMySubmission
+      summary: Read one submission (own, or any for reviewers/administrators)
       parameters:
         - $ref: '#/components/parameters/SubmissionId'
       responses:
@@ -187,12 +331,9 @@ paths:
   /submissions/{id}/resubmit:
     post:
       tags: [submissions]
-      operationId: resubmit
-      summary: Replace the artifact of a rejected submission
-      description: |
-        Permitted only while the submission is rejected. The version identity is
-        unchanged; the new bytes and digest are verified again, and the submission
-        returns to the queue. A published version can never be resubmitted.
+      operationId: resubmitSubmission
+      summary: Replace the bytes of a rejected submission
+      description: Only the submitter or an administrator, and only while the submission is rejected. Keeps the submission id and review history.
       parameters:
         - $ref: '#/components/parameters/SubmissionId'
       requestBody:
@@ -211,27 +352,48 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/UnprocessableArtifact' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /files/{uploadId}/{fileName}:
+    get:
+      tags: [files]
+      operationId: getStoredArtifact
+      summary: Serve stored artifact bytes
+      security: []
+      parameters:
+        - name: uploadId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: fileName
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 'ZIP bytes (`Content-Disposition: attachment`, `x-artifact-sha512` header).'
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /admin/submissions:
     get:
       tags: [administration]
-      operationId: listSubmissions
+      operationId: listAdminSubmissions
       summary: Review queue
       parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
         - name: status
           in: query
-          schema:
-            type: string
-            enum: [submitted, under_review, approved, rejected, withdrawn]
+          schema: { $ref: '#/components/schemas/SubmissionStatus' }
+        - name: type
+          in: query
+          schema: { $ref: '#/components/schemas/ArtifactType' }
         - name: q
           in: query
           schema: { type: string, maxLength: 200 }
-        - name: page
-          in: query
-          schema: { type: integer, minimum: 1, default: 1 }
-        - name: pageSize
-          in: query
-          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
       responses:
         '200':
           description: One page of submissions.
@@ -245,7 +407,7 @@ paths:
     get:
       tags: [administration]
       operationId: getAdminSubmission
-      summary: One submission with its review history
+      summary: One submission with review history
       parameters:
         - $ref: '#/components/parameters/SubmissionId'
       responses:
@@ -261,10 +423,7 @@ paths:
     post:
       tags: [administration]
       operationId: approveSubmission
-      summary: Approve and publish
-      description: |
-        One transaction flips the version to `APPROVED`, sets `publishedAt`, marks
-        the submission approved, appends the review decision and the audit event.
+      summary: Approve and publish the version
       parameters:
         - $ref: '#/components/parameters/SubmissionId'
       requestBody:
@@ -289,8 +448,7 @@ paths:
     post:
       tags: [administration]
       operationId: rejectSubmission
-      summary: Reject
-      description: Records the reason as the review comment and leaves the version unpublished.
+      summary: Reject with a mandatory reason
       parameters:
         - $ref: '#/components/parameters/SubmissionId'
       requestBody:
@@ -310,16 +468,34 @@ paths:
               schema: { $ref: '#/components/schemas/Submission' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /admin/plugins/{name}/withdraw:
+  /admin/submissions/{id}/artifact:
+    get:
+      tags: [administration]
+      operationId: downloadSubmissionArtifact
+      summary: Download the exact verified bytes of a submission
+      parameters:
+        - $ref: '#/components/parameters/SubmissionId'
+      responses:
+        '200':
+          description: ZIP bytes with `x-artifact-sha512`.
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/artifacts/{id}/withdraw:
     post:
       tags: [administration]
-      operationId: withdrawPlugin
-      summary: Withdraw a plugin from the catalog
-      description: Reversible and non-destructive — no row is deleted.
+      operationId: withdrawArtifact
+      summary: Withdraw an artifact from the catalog (non-destructive)
       parameters:
-        - $ref: '#/components/parameters/PluginName'
+        - $ref: '#/components/parameters/ArtifactId'
       requestBody:
         required: false
         content:
@@ -333,83 +509,113 @@ paths:
           description: Withdrawal confirmed.
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  name: { type: string }
-                  status: { type: string, enum: [withdrawn] }
+              schema: { $ref: '#/components/schemas/WithdrawArtifactResult' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /admin/plugins/{name}/versions/{version}/withdraw:
+  /admin/artifacts/{id}/versions/{version}/withdraw:
     post:
       tags: [administration]
-      operationId: withdrawVersion
-      summary: Withdraw one published version
+      operationId: withdrawArtifactVersion
+      summary: Withdraw one published version and recompute latest
       parameters:
-        - $ref: '#/components/parameters/PluginName'
-        - name: version
+        - $ref: '#/components/parameters/ArtifactId'
+        - $ref: '#/components/parameters/Version'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string, maxLength: 4000 }
+      responses:
+        '200':
+          description: Withdrawal confirmed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WithdrawVersionResult' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /admin/reservations/{type}/{name}/release:
+    post:
+      tags: [administration]
+      operationId: releaseReservation
+      summary: Release an unpublished identity reservation
+      parameters:
+        - name: type
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/ArtifactType' }
+        - name: name
           in: path
           required: true
           schema: { type: string }
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                reason: { type: string, maxLength: 4000 }
       responses:
         '200':
-          description: Withdrawal confirmed.
+          description: Reservation released.
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  name: { type: string }
-                  version: { type: string }
-                  status: { type: string, enum: [withdrawn] }
+              schema: { $ref: '#/components/schemas/ReleaseReservationResult' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+
+  /health:
+    get:
+      tags: [health]
+      operationId: health
+      summary: Liveness, database reachability and storage kind
+      security: []
+      responses:
+        '200':
+          description: Healthy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+        '503':
+          description: Store unreachable.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
 
 components:
   securitySchemes:
     huaqiuToken:
       type: apiKey
       in: header
-      name: x-user-token
+      name: X-Token
       description: |
-        A Huaqiu access token, verified against `HUAQIU_VALIDATE_URL`
-        (`https://www.eda.cn/api/token/validate`) — the same check
-        `@huaqiu/dsh-auth` runs. That check answers "genuine or not" and no user
-        id, so a caller must also send `x-huaqiu-user`; when a deployment sets
-        `HUAQIU_IDENTITY_URL`, the identity is resolved server-side and the
-        asserted id is ignored. Roles are always resolved server-side; role
-        claims sent by a client are discarded.
+        A Huaqiu access token verified against `HUAQIU_VALIDATE_URL`
+        (`https://www.eda.cn/api/token/validate`). That check answers only
+        "genuine or not", so a caller also sends `x-huaqiu-user` (or the
+        `huaqiu_user` cookie), read only after the token is accepted. When
+        `HUAQIU_IDENTITY_URL` is configured, identity is resolved server-side.
+        Roles are always resolved server-side. Legacy `x-user-token` header and
+        `huaqiu_token` cookie are accepted aliases.
 
   parameters:
-    HuaqiuUser:
-      name: x-huaqiu-user
-      in: header
-      required: true
-      description: |
-        The caller's Huaqiu user id, read only after the token is accepted. The
-        DSH Host fills it from the session that produced the token. A browser
-        sends `huaqiu_user` as a cookie instead, which is how the portal signs
-        in without setting headers. A display name may accompany it in
-        `x-huaqiu-nickname`, percent-encoded.
-      schema: { type: string, example: '10086' }
-
-    PluginName:
-      name: name
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 10000, default: 1 }
+    PageSize:
+      name: pageSize
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    ArtifactId:
+      name: id
       in: path
       required: true
-      description: The package name, URL-encoded (for example `@huaqiu%2Fdsh-plugin-market`).
-      schema: { type: string, example: '@huaqiu/dsh-plugin-market' }
+      schema: { type: string }
+    Version:
+      name: version
+      in: path
+      required: true
+      schema: { type: string, example: 1.0.0 }
     SubmissionId:
       name: id
       in: path
@@ -438,12 +644,12 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     Conflict:
-      description: The resource is in a state that forbids this change.
+      description: The resource state forbids this change; `details.reason` names why.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
     UnprocessableArtifact:
-      description: The artifact is unsafe, not a distributable package, or disagrees with the submission.
+      description: The archive is unsafe, not a distributable package, or disagrees with the submission claims.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -471,77 +677,111 @@ components:
             details:
               type: object
               additionalProperties: true
+              description: For conflicts, includes `reason` (one of `CONFLICT_REASONS`).
+
+    ArtifactType:
+      type: string
+      enum: [plugin, skill]
+
+    SubmissionStatus:
+      type: string
+      enum: [submitted, under_review, approved, rejected, withdrawn]
+
+    LicenseId:
+      type: string
+      enum: [MIT, Apache-2.0, GPL-3.0, BSD-2-Clause, BSD-3-Clause, LGPL-3.0, MPL-2.0, Proprietary, Other]
+
+    Category:
+      type: object
+      required: [id, name, description, sortOrder, enabled]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string, nullable: true }
+        sortOrder: { type: integer }
+        enabled: { type: boolean }
+
+    CategoryListResult:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Category' }
+
+    Compatibility:
+      type: object
+      properties:
+        dsh: { type: string, description: SemVer range the DSH runtime must satisfy }
+        minManagerVersion: { type: string, description: Lowest Plugin Manager version }
 
     Publisher:
       type: object
       required: [id, name]
       properties:
-        id: { type: string, description: Opaque publisher identity. }
+        id: { type: string }
         name: { type: string }
 
-    Compatibility:
+    ArtifactSummary:
       type: object
+      required: [id, type, name, displayName, shortDescription, categoryId, license, iconUrl, publisher, latestVersion, compatibility, updatedAt]
       properties:
-        dsh:
-          type: string
-          description: SemVer range the DSH runtime must satisfy, e.g. `^0.2.2-rc.1`.
-        minManagerVersion:
-          type: string
-          description: Lowest Plugin Manager version that can install this version.
-
-    PluginSummary:
-      type: object
-      required: [name, displayName, description, category, iconUrl, publisher, updatedAt]
-      properties:
-        name: { type: string, example: '@huaqiu/pcb-assistant' }
+        id: { type: string }
+        type: { $ref: '#/components/schemas/ArtifactType' }
+        name: { type: string }
         displayName: { type: string }
-        description: { type: string }
-        category:
-          type: string
-          enum: [pcb, schematic, library, manufacturing, workflow, other]
-        iconUrl: { type: string, format: uri, nullable: true }
+        shortDescription: { type: string }
+        categoryId: { type: string }
+        license: { $ref: '#/components/schemas/LicenseId' }
+        licenseName: { type: string, nullable: true }
+        iconUrl: { type: string, nullable: true }
         publisher: { $ref: '#/components/schemas/Publisher' }
-        latestVersion: { type: string, description: Highest approved version. }
+        latestVersion: { type: string }
         compatibility: { $ref: '#/components/schemas/Compatibility' }
         updatedAt: { type: string, format: date-time }
 
-    PluginListResult:
+    VersionSummary:
+      type: object
+      required: [version, releaseNotes, publishedAt, size, compatibility]
+      properties:
+        version: { type: string }
+        releaseNotes: { type: string, nullable: true }
+        publishedAt: { type: string, format: date-time }
+        size: { type: integer, minimum: 1 }
+        compatibility: { $ref: '#/components/schemas/Compatibility' }
+
+    ArtifactDetail:
+      allOf:
+        - $ref: '#/components/schemas/ArtifactSummary'
+        - type: object
+          required: [longDescription, repositoryUrl, createdAt, status, versions]
+          properties:
+            longDescription: { type: string, nullable: true }
+            repositoryUrl: { type: string, nullable: true }
+            createdAt: { type: string, format: date-time }
+            status: { type: string, enum: [active] }
+            versions:
+              type: array
+              items: { $ref: '#/components/schemas/VersionSummary' }
+
+    ArtifactListResult:
       type: object
       required: [items, page, pageSize, total, totalPages]
       properties:
         items:
           type: array
-          items: { $ref: '#/components/schemas/PluginSummary' }
+          items: { $ref: '#/components/schemas/ArtifactSummary' }
         page: { type: integer }
         pageSize: { type: integer }
         total: { type: integer }
         totalPages: { type: integer }
 
-    VersionSummary:
-      type: object
-      required: [version, description, compatibility, publishedAt]
-      properties:
-        version: { type: string }
-        description: { type: string, nullable: true }
-        compatibility: { $ref: '#/components/schemas/Compatibility' }
-        publishedAt: { type: string, format: date-time }
-
-    PluginDetail:
-      allOf:
-        - $ref: '#/components/schemas/PluginSummary'
-        - type: object
-          required: [repositoryUrl, createdAt, versions]
-          properties:
-            repositoryUrl: { type: string, format: uri, nullable: true }
-            createdAt: { type: string, format: date-time }
-            versions:
-              type: array
-              items: { $ref: '#/components/schemas/VersionSummary' }
-
     VersionListResult:
       type: object
-      required: [name, items]
+      required: [id, type, name, items]
       properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/ArtifactType' }
         name: { type: string }
         items:
           type: array
@@ -551,20 +791,16 @@ components:
       type: object
       required: [url, sha512, size]
       properties:
-        url:
-          type: string
-          format: uri
-          description: Immutable, version-specific artifact URL on the approved storage host.
-        sha512:
-          type: string
-          pattern: '^[a-f0-9]{128}$'
-          description: Hex SHA-512 the client recomputes over the downloaded bytes.
+        url: { type: string, format: uri }
+        sha512: { type: string, pattern: '^[a-f0-9]{128}$' }
         size: { type: integer, minimum: 1 }
 
     InstallationMetadata:
       type: object
-      required: [name, displayName, version, description, artifact, compatibility, manifest, publishedAt]
+      required: [id, type, name, displayName, version, description, artifact, compatibility, manifest, market, publishedAt]
       properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/ArtifactType' }
         name: { type: string }
         displayName: { type: string }
         version: { type: string }
@@ -574,55 +810,100 @@ components:
         manifest:
           type: object
           additionalProperties: true
-          description: The `package.json` snapshot read from the artifact during review.
+          description: The `package.json` snapshot (plugin) or SKILL.md frontmatter (skill) read from the archive.
+        market:
+          type: object
+          additionalProperties: true
+          description: The parsed `huaqiu-market.json` as stored with the version.
         publishedAt: { type: string, format: date-time }
 
-    CreateSubmissionInput:
+    UploadResponse:
       type: object
-      required:
-        [name, version, displayName, description, category, manifest,
-         artifactUrl, sha512, artifactSize]
+      required: [id, fileName, artifact, createdAt]
       properties:
+        id: { type: string }
+        fileName: { type: string }
+        artifact: { $ref: '#/components/schemas/Artifact' }
+        createdAt: { type: string, format: date-time }
+
+    UploadListResult:
+      type: object
+      required: [items, page, pageSize, total, totalPages]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/UploadResponse' }
+        page: { type: integer }
+        pageSize: { type: integer }
+        total: { type: integer }
+        totalPages: { type: integer }
+
+    SourceInfo:
+      type: object
+      properties:
+        kind: { type: string, enum: [registry, git, local, unknown] }
+        reference: { type: string, maxLength: 500 }
+
+    CreateArtifactSubmissionInput:
+      type: object
+      required: [uploadId, type, name, version, displayName, shortDescription, categoryId, license]
+      properties:
+        uploadId: { type: string }
+        type: { $ref: '#/components/schemas/ArtifactType' }
         name: { type: string }
         version: { type: string }
         displayName: { type: string, maxLength: 120 }
-        description: { type: string, maxLength: 2000 }
-        category:
-          type: string
-          enum: [pcb, schematic, library, manufacturing, workflow, other]
+        shortDescription: { type: string, maxLength: 2000 }
+        longDescription: { type: string, maxLength: 40000 }
+        categoryId: { type: string }
+        license: { $ref: '#/components/schemas/LicenseId' }
+        licenseName: { type: string, maxLength: 120 }
         iconUrl: { type: string, format: uri }
         repositoryUrl: { type: string, format: uri }
         releaseNotes: { type: string, maxLength: 8000 }
         manifest:
           type: object
           additionalProperties: true
-          description: The plugin's `package.json` as the client read it; the server verifies it against the artifact.
-        artifactUrl: { type: string, format: uri }
-        sha512: { type: string, pattern: '^[a-f0-9]{128}$' }
-        artifactSize: { type: integer, minimum: 1 }
+          description: Client manifest snapshot claim; compared with the archive's manifest.
         compatibility: { $ref: '#/components/schemas/Compatibility' }
-        source:
+        source: { $ref: '#/components/schemas/SourceInfo' }
+
+    CreateVersionInput:
+      type: object
+      required: [uploadId, version]
+      properties:
+        uploadId: { type: string }
+        version: { type: string }
+        releaseNotes: { type: string, maxLength: 8000 }
+        manifest:
           type: object
-          properties:
-            kind: { type: string, enum: [registry, git, local, unknown] }
-            reference: { type: string, maxLength: 500 }
+          additionalProperties: true
+        compatibility: { $ref: '#/components/schemas/Compatibility' }
+        source: { $ref: '#/components/schemas/SourceInfo' }
 
     ResubmitInput:
       type: object
-      required: [artifactUrl, sha512, artifactSize]
+      required: [uploadId]
       properties:
-        artifactUrl: { type: string, format: uri }
-        sha512: { type: string, pattern: '^[a-f0-9]{128}$' }
-        artifactSize: { type: integer, minimum: 1 }
+        uploadId: { type: string }
         releaseNotes: { type: string, maxLength: 8000 }
+
+    PatchArtifactInput:
+      type: object
+      properties:
+        shortDescription: { type: string, maxLength: 2000 }
+        longDescription: { type: string, maxLength: 40000, nullable: true }
+        categoryId: { type: string }
+        license: { $ref: '#/components/schemas/LicenseId' }
+        licenseName: { type: string, maxLength: 120, nullable: true }
+        iconUrl: { type: string, format: uri, nullable: true }
+        repositoryUrl: { type: string, format: uri, nullable: true }
 
     ReviewView:
       type: object
       required: [decision, comment, reviewer, createdAt]
       properties:
-        decision:
-          type: string
-          enum: [approve, reject, withdraw, request_changes]
+        decision: { type: string, enum: [approve, reject, withdraw, request_changes] }
         comment: { type: string, nullable: true }
         reviewer: { type: string, nullable: true }
         createdAt: { type: string, format: date-time }
@@ -630,18 +911,24 @@ components:
     Submission:
       type: object
       required:
-        [id, status, pluginName, version, submitter, artifact, releaseNotes,
+        [id, uploadId, status, type, name, version, displayName, shortDescription,
+         longDescription, categoryId, license, licenseName, releaseNotes, artifact,
          submittedAt, updatedAt, publishedAt, rejectionReason, reviews]
       properties:
         id: { type: string }
-        status:
-          type: string
-          enum: [submitted, under_review, approved, rejected, withdrawn]
-        pluginName: { type: string, nullable: true }
+        uploadId: { type: string }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
+        type: { $ref: '#/components/schemas/ArtifactType' }
+        name: { type: string }
         version: { type: string }
-        submitter: { type: string }
-        artifact: { $ref: '#/components/schemas/Artifact' }
+        displayName: { type: string }
+        shortDescription: { type: string }
+        longDescription: { type: string, nullable: true }
+        categoryId: { type: string }
+        license: { type: string }
+        licenseName: { type: string, nullable: true }
         releaseNotes: { type: string, nullable: true }
+        artifact: { $ref: '#/components/schemas/Artifact' }
         submittedAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
         publishedAt: { type: string, format: date-time, nullable: true }
@@ -661,3 +948,108 @@ components:
         pageSize: { type: integer }
         total: { type: integer }
         totalPages: { type: integer }
+
+    OwnedArtifact:
+      type: object
+      required:
+        [id, type, name, displayName, shortDescription, longDescription, categoryId,
+         license, licenseName, repositoryUrl, status, latestVersion, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/ArtifactType' }
+        name: { type: string }
+        displayName: { type: string }
+        shortDescription: { type: string }
+        longDescription: { type: string, nullable: true }
+        categoryId: { type: string }
+        license: { type: string }
+        licenseName: { type: string, nullable: true }
+        repositoryUrl: { type: string, nullable: true }
+        status: { type: string, enum: [active, withdrawn] }
+        latestVersion: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    OwnedArtifactList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/OwnedArtifact' }
+
+    InstalledArtifactInput:
+      type: object
+      required: [type, name, version]
+      properties:
+        type: { $ref: '#/components/schemas/ArtifactType' }
+        name: { type: string }
+        version: { type: string }
+
+    CheckUpdatesInput:
+      type: object
+      required: [artifacts]
+      properties:
+        artifacts:
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/InstalledArtifactInput' }
+
+    AvailableUpdate:
+      type: object
+      required: [id, type, name, installedVersion, latestVersion, releaseNotes, publishedAt, artifact, compatibility]
+      properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/ArtifactType' }
+        name: { type: string }
+        installedVersion: { type: string }
+        latestVersion: { type: string }
+        releaseNotes: { type: string, nullable: true }
+        publishedAt: { type: string, format: date-time }
+        artifact: { $ref: '#/components/schemas/Artifact' }
+        compatibility: { $ref: '#/components/schemas/Compatibility' }
+
+    CheckUpdatesResult:
+      type: object
+      required: [updates]
+      properties:
+        updates:
+          type: array
+          items: { $ref: '#/components/schemas/AvailableUpdate' }
+
+    WithdrawArtifactResult:
+      type: object
+      required: [id, type, name, status]
+      properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/ArtifactType' }
+        name: { type: string }
+        status: { type: string, enum: [withdrawn] }
+
+    WithdrawVersionResult:
+      type: object
+      required: [id, type, name, version, status]
+      properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/ArtifactType' }
+        name: { type: string }
+        version: { type: string }
+        status: { type: string, enum: [withdrawn] }
+
+    ReleaseReservationResult:
+      type: object
+      required: [type, name, status]
+      properties:
+        type: { $ref: '#/components/schemas/ArtifactType' }
+        name: { type: string }
+        status: { type: string, enum: [released] }
+
+    Health:
+      type: object
+      required: [status, version, database, storage, identity]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        version: { type: string }
+        database: { type: string, enum: [ok, unconfigured, unreachable] }
+        storage: { type: string }
+        identity: { type: string }

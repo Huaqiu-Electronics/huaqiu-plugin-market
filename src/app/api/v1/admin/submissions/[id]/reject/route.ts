@@ -1,5 +1,6 @@
 /**
- * `POST /api/v1/admin/submissions/:id/reject` — record a rejection and its reason.
+ * `POST /api/v1/admin/submissions/{id}/reject` — require a reason (3–4,000
+ * characters), record the rejection and keep the version unpublished.
  */
 import { rejectSchema } from '@/contracts'
 import { getServices } from '@/lib/container'
@@ -17,6 +18,6 @@ export async function POST(
     const actor = await actorOf(request, services)
     const { id } = await context.params
     const input = await readJson(request, rejectSchema)
-    return json(await services.review.reject(id, input, actor))
+    return json(await services.review.reject(decodeURIComponent(id), input, actor))
   })
 }

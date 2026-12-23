@@ -2,12 +2,11 @@
  * Shared presentation pieces for the public marketplace.
  *
  * Server components only: the marketplace pages read the catalog through the
- * service layer, never through its own HTTP API (spec §8 — the website is a
- * discovery surface, the API is for clients).
+ * service layer, never through its own HTTP API. The website is a discovery
+ * surface; the versioned API is for clients.
  */
 import Link from 'next/link'
-import type { PluginSummary, SubmissionView } from '@/contracts'
-import { CATEGORIES } from '@/contracts'
+import type { ArtifactSummary, CategoryView, SubmissionView } from '@/contracts'
 
 export function TopBar({ active }: { active?: 'browse' | 'admin' | 'docs' }): React.ReactElement {
   return (
@@ -17,13 +16,13 @@ export function TopBar({ active }: { active?: 'browse' | 'admin' | 'docs' }): Re
           Huaqiu Plugin Market
         </Link>
         <nav className="topbar__nav">
-          <Link href="/plugins" aria-current={active === 'browse' ? 'page' : undefined}>
+          <Link href="/artifacts" aria-current={active === 'browse' ? 'page' : undefined}>
             Browse
           </Link>
           <Link href="/admin/submissions" aria-current={active === 'admin' ? 'page' : undefined}>
             Admin
           </Link>
-          <Link href="/api/v1/plugins" aria-current={active === 'docs' ? 'page' : undefined}>
+          <Link href="/api/v1/artifacts" aria-current={active === 'docs' ? 'page' : undefined}>
             API
           </Link>
         </nav>
@@ -32,21 +31,28 @@ export function TopBar({ active }: { active?: 'browse' | 'admin' | 'docs' }): Re
   )
 }
 
-export function CategoryFilter({ value }: { value?: string }): React.ReactElement {
+export function CategoryFilter({
+  value,
+  type,
+  categories,
+}: {
+  value?: string
+  type?: string
+  categories: readonly CategoryView[]
+}): React.ReactElement {
   return (
-    <form className="toolbar" action="/plugins" method="get">
-      <input
-        type="search"
-        name="q"
-        placeholder="Search plugins…"
-        aria-label="Search plugins"
-        defaultValue=""
-      />
+    <form className="toolbar" action="/artifacts" method="get">
+      <input type="search" name="q" placeholder="Search artifacts…" aria-label="Search artifacts" defaultValue="" />
+      <select name="type" defaultValue={type ?? 'all'} aria-label="Artifact type">
+        <option value="all">All types</option>
+        <option value="plugin">Plugins</option>
+        <option value="skill">Skills</option>
+      </select>
       <select name="category" defaultValue={value ?? ''} aria-label="Category">
         <option value="">All categories</option>
-        {CATEGORIES.map((category) => (
-          <option key={category} value={category}>
-            {category}
+        {categories.map((category) => (
+          <option key={category.id} value={category.id}>
+            {category.name}
           </option>
         ))}
       </select>
@@ -56,33 +62,32 @@ export function CategoryFilter({ value }: { value?: string }): React.ReactElemen
 }
 
 /** One catalog card. */
-export function PluginCard({ plugin }: { plugin: PluginSummary }): React.ReactElement {
-  const initial = plugin.displayName.trim().charAt(0).toUpperCase() || '?'
+export function ArtifactCard({ artifact }: { artifact: ArtifactSummary }): React.ReactElement {
+  const initial = artifact.displayName.trim().charAt(0).toUpperCase() || '?'
   return (
-    <Link className="card" href={`/plugins/${encodeURIComponent(plugin.name)}`}>
-      {plugin.iconUrl === null ? (
+    <Link className="card" href={`/artifacts/${encodeURIComponent(artifact.id)}`}>
+      {artifact.iconUrl === null ? (
         <span className="icon icon--placeholder" aria-hidden="true">
           {initial}
         </span>
       ) : (
         // Icons live on the artifact host, so next/image cannot optimize them.
         // eslint-disable-next-line @next/next/no-img-element
-        <img className="icon" src={plugin.iconUrl} alt="" width={40} height={40} />
+        <img className="icon" src={artifact.iconUrl} alt="" width={40} height={40} />
       )}
       <span className="card__body">
         <span className="card__title">
-          {plugin.displayName}
-          {plugin.latestVersion === undefined ? null : (
-            <span className="badge badge--accent">{plugin.latestVersion}</span>
-          )}
+          {artifact.displayName}
+          <span className="badge badge--accent">{artifact.latestVersion}</span>
         </span>
-        <span className="card__name">{plugin.name}</span>
-        <span className="card__desc">{plugin.description || 'No description provided.'}</span>
+        <span className="card__name">{artifact.name}</span>
+        <span className="card__desc">{artifact.shortDescription || 'No description provided.'}</span>
         <span className="badges">
-          <span className="badge">{plugin.category}</span>
-          <span className="badge">{plugin.publisher.name}</span>
-          {plugin.compatibility?.dsh === undefined ? null : (
-            <span className="badge">DSH {plugin.compatibility.dsh}</span>
+          <span className="badge">{artifact.type}</span>
+          <span className="badge">{artifact.categoryId}</span>
+          <span className="badge">{artifact.publisher.name}</span>
+          {artifact.compatibility.dsh === undefined ? null : (
+            <span className="badge">DSH {artifact.compatibility.dsh}</span>
           )}
         </span>
       </span>
@@ -104,4 +109,10 @@ export function StatusBadge({ status }: { status: SubmissionView['status'] }): R
 
 export function Empty({ children }: { children: React.ReactNode }): React.ReactElement {
   return <div className="empty">{children}</div>
+}
+
+/** `2026-12-21 08:45 UTC` — stable across server locales. */
+export function formatTimestamp(value: string | null | undefined): string {
+  if (value === null || value === undefined) return '—'
+  return new Date(value).toISOString().replace('T', ' ').slice(0, 16)
 }

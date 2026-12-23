@@ -1,13 +1,16 @@
 /**
- * Composition root.
+ * Composition root (v2).
  *
- * One place decides which adapters this process runs on. Production uses
- * PostgreSQL plus the real Datastream artifact source; a checkout with no
- * `DATABASE_URL` uses the in-memory repository *and still verifies artifacts
- * over the network*, because verification is an HTTP read that needs no
- * database. Only `ARTIFACT_SOURCE=offline` turns verification off. The
- * repository choice is logged once, loudly, because "why is my data gone" must
- * never be a mystery.
+ * One place decides which adapters this process runs on:
+ *
+ * - repository: Prisma when `DATABASE_URL` is set, otherwise the file-backed POC
+ *   store (or in-memory when `POC_STORE_FILE=off`).
+ * - storage: local upload directory by default; replaceable behind
+ *   `UploadStorage` (the seam for Huaqiu OSS / object storage).
+ * - identity: see `modules/identity`.
+ *
+ * The graph is parked on `globalThis` so a Next dev server compiling a route for
+ * the first time keeps the same repository, service instances and rate limiters.
  */
 import { resolve } from 'node:path'
 import { getConfig, type Config } from './config'
@@ -17,66 +20,87 @@ import { createPrismaRepository } from '@/infrastructure/database/prisma-reposit
 import { createMemoryRepository } from '@/infrastructure/database/memory-repository'
 import { createFileRepository } from '@/infrastructure/database/file-repository'
 import type { MarketplaceRepository } from '@/infrastructure/database/repository'
-import { createCatalogService, type CatalogService } from '@/modules/catalog/service'
-import { createSubmissionService, type SubmissionService } from '@/modules/submissions/service'
+import { createLocalUploadStorage, type UploadStorage } from '@/infrastructure/storage'
+import { createCategoryService, type CategoryService } from '@/modules/categories/service'
+import { createUploadService, type UploadService } from '@/modules/uploads/service'
+import { createArtifactService, type ArtifactService } from '@/modules/artifacts/service'
+import {
+  createCatalogService,
+  createUpdateService,
+  type CatalogService,
+} from '@/modules/catalog/service'
 import { createReviewService, type ReviewService } from '@/modules/review/service'
-import { datastreamSourceFor } from '@/infrastructure/datastream'
-import type { ArtifactSource } from '@/modules/distribution/artifact'
+import { createDownloadService, type DownloadService } from '@/modules/distribution/download'
+import type { ArchiveLimits } from '@/modules/distribution/validate'
 import { createIdentityProvider } from '@/modules/identity'
 import type { IdentityProvider } from '@/modules/identity/service'
+
+export type UpdateService = ReturnType<typeof createUpdateService>
 
 export interface Services {
   readonly config: Config
   readonly repository: MarketplaceRepository
-  readonly artifactSource: ArtifactSource
+  readonly storage: UploadStorage
   readonly identity: IdentityProvider
+  readonly categories: CategoryService
+  readonly uploads: UploadService
+  readonly artifacts: ArtifactService
   readonly catalog: CatalogService
-  readonly submissions: SubmissionService
+  readonly updates: UpdateService
   readonly review: ReviewService
+  readonly download: DownloadService
   readonly submissionLimiter: RateLimiter
   readonly identityLimiter: RateLimiter
 }
 
-/**
- * The graph is parked on `globalThis`, not just in this module.
- *
- * A Next dev server re-evaluates the module graph when it compiles a route for
- * the first time, which used to hand the new route a *fresh* in-memory
- * repository: opening a submission detail page for the first time made that
- * submission "not found", and the queue behind it empty. `globalThis` survives
- * recompilation, so one process keeps one store. `POC_STORE_FILE` covers the
- * case that also matters: a restart.
- */
 const globalForServices = globalThis as typeof globalThis & { __huaqiuMarketServices?: Services }
 
 let cached: Services | undefined
 
-/**
- * Build the service graph for this process.
- *
- * @param overrides - test seam; any missing piece falls back to the environment.
- */
-export function buildServices(overrides: Partial<Pick<Services, 'config' | 'repository' | 'artifactSource' | 'identity'>> = {}): Services {
-  const config = overrides.config ?? getConfig()
-  const repository = overrides.repository ?? defaultRepository(config)
-  const artifactSource = overrides.artifactSource ?? defaultArtifactSource(config)
-  const identity = overrides.identity ?? createIdentityProvider(config)
-
-  const limits = {
-    maxBytes: config.artifactMaxBytes,
+export function archiveLimitsOf(config: Config): ArchiveLimits {
+  return {
+    maxBytes: config.uploadMaxBytes,
     maxEntries: config.archiveMaxEntries,
     maxExpandedBytes: config.archiveMaxExpandedBytes,
     maxCompressionRatio: config.archiveMaxCompressionRatio,
   }
+}
+
+export function buildServices(
+  overrides: Partial<Pick<Services, 'config' | 'repository' | 'storage' | 'identity'>> = {},
+): Services {
+  const config = overrides.config ?? getConfig()
+  const repository = overrides.repository ?? defaultRepository(config)
+  const storage =
+    overrides.storage ??
+    createLocalUploadStorage({
+      dir: resolve(config.uploadDir),
+      publicBaseUrl: config.publicBaseUrl,
+      maxBytes: config.uploadMaxBytes,
+    })
+  const identity = overrides.identity ?? createIdentityProvider(config)
+  const limits = archiveLimitsOf(config)
+
+  const categories = createCategoryService(repository)
 
   return {
     config,
     repository,
-    artifactSource,
+    storage,
     identity,
-    catalog: createCatalogService(repository),
-    submissions: createSubmissionService({ repository, source: artifactSource, limits }),
-    review: createReviewService(repository),
+    categories,
+    uploads: createUploadService({ repository, storage, limits }),
+    artifacts: createArtifactService({
+      repository,
+      storage,
+      limits,
+      categories,
+      reservationTtlDays: config.reservationTtlDays,
+    }),
+    catalog: createCatalogService({ repository, categories }),
+    updates: createUpdateService(repository),
+    review: createReviewService({ repository }),
+    download: createDownloadService({ repository, storage }),
     submissionLimiter: createRateLimiter(config.rateLimitSubmissionsPerMinute),
     identityLimiter: createRateLimiter(config.rateLimitIdentityPerMinute),
   }
@@ -91,15 +115,6 @@ function defaultRepository(config: Config): MarketplaceRepository {
   }
   logger.warn('DATABASE_URL is not set: using the in-memory repository (data is lost on restart)')
   return createMemoryRepository()
-}
-
-function defaultArtifactSource(config: Config): ArtifactSource {
-  if (config.artifactSource === 'offline') {
-    // An explicit choice, so it is worth one line: this process will refuse
-    // every submission because it has no way to read the bytes.
-    logger.warn('ARTIFACT_SOURCE=offline: artifact verification is disabled (every submission is refused)')
-  }
-  return datastreamSourceFor(config)
 }
 
 /** The process-wide services, built on first use. */

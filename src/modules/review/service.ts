@@ -1,33 +1,62 @@
 /**
  * Review service: the administrative decisions, and the audit trail they leave.
  *
- * Review history is append-only — a rejection is followed by a new submission,
- * never by editing the old decision (spec §4). Every state change here happens
- * inside one transaction with its review row and audit row, so "approved without
- * a decision" and "decided without a status" are both impossible.
+ * Review history is append-only — a rejection is followed by a resubmission of
+ * the same submission (new bytes, same id), never by editing the old decision.
+ * Every state change here happens inside one transaction with its review row and
+ * audit row, so "approved without a decision" and "decided without a status" are
+ * both impossible.
  */
+import type {
+  SubmissionListQuery,
+  SubmissionListResult,
+  SubmissionView,
+} from '@/contracts'
 import type { MarketplaceRepository } from '@/infrastructure/database/repository'
-import type { SubmissionListQuery, SubmissionListResult, SubmissionView } from '@/contracts'
-import { conflict, forbidden, notFound } from '@/lib/errors'
+import { conflict, forbidden, invalidInput, notFound } from '@/lib/errors'
+import { compareVersions } from '@/lib/semver'
 import { isAdmin, requireActor, requireRole, type Actor } from '../identity/service'
-import type { SubmissionBundle } from '../types'
-import { persistedSubmissionStatus } from '../status-map'
-import { toSubmissionView } from '../submissions/service'
+import { toSubmissionView } from '../artifacts/service'
+import type { ArtifactType, SubmissionBundle } from '../types'
+
+export interface WithdrawResult {
+  readonly id: string
+  readonly type: ArtifactType
+  readonly name: string
+  readonly version?: string
+  readonly status: 'withdrawn'
+}
+
+export interface ReleaseResult {
+  readonly type: ArtifactType
+  readonly name: string
+  readonly status: 'released'
+}
 
 export interface ReviewService {
   queue(query: SubmissionListQuery, actor: Actor | null): Promise<SubmissionListResult>
+  getSubmission(id: string, actor: Actor | null): Promise<SubmissionView>
   approve(id: string, input: { comment?: string }, actor: Actor | null): Promise<SubmissionView>
   reject(id: string, input: { reason: string }, actor: Actor | null): Promise<SubmissionView>
-  withdrawPlugin(name: string, input: { reason?: string }, actor: Actor | null): Promise<{ name: string; status: 'withdrawn' }>
-  withdrawVersion(
-    name: string,
+  withdrawArtifact(id: string, input: { reason?: string }, actor: Actor | null): Promise<WithdrawResult>
+  withdrawArtifactVersion(
+    id: string,
     version: string,
     input: { reason?: string },
     actor: Actor | null,
-  ): Promise<{ name: string; version: string; status: 'withdrawn' }>
+  ): Promise<WithdrawResult>
+  releaseReservation(type: ArtifactType, name: string, actor: Actor | null): Promise<ReleaseResult>
 }
 
-export function createReviewService(repository: MarketplaceRepository): ReviewService {
+export interface ReviewServiceOptions {
+  readonly repository: MarketplaceRepository
+  readonly now?: () => Date
+}
+
+export function createReviewService(options: ReviewServiceOptions): ReviewService {
+  const { repository } = options
+  const clock = options.now ?? (() => new Date())
+
   const loadBundle = async (id: string): Promise<SubmissionBundle> => {
     const bundle = await repository.getSubmissionBundle(id)
     if (bundle === null) throw notFound('no such submission')
@@ -40,59 +69,85 @@ export function createReviewService(repository: MarketplaceRepository): ReviewSe
   return {
     async queue(query: SubmissionListQuery, actor: Actor | null): Promise<SubmissionListResult> {
       requireRole(actor, 'reviewer')
-      const page = await repository.listSubmissions({
-        ...(query.status === undefined ? {} : { status: persistedSubmissionStatus(query.status) }),
-        ...(query.q === undefined ? {} : { q: query.q }),
+      const result = await repository.listSubmissions({
+        ...(query.status === undefined ? {} : { status: query.status }),
+        ...(query.q === undefined || query.q.trim() === '' ? {} : { q: query.q.trim() }),
+        ...(query.type === undefined ? {} : { type: query.type }),
         skip: (query.page - 1) * query.pageSize,
         take: query.pageSize,
       })
       return {
-        items: page.items.map(toSubmissionView),
+        items: result.items.map(toSubmissionView),
         page: query.page,
         pageSize: query.pageSize,
-        total: page.total,
-        totalPages: Math.max(1, Math.ceil(page.total / query.pageSize)),
+        total: result.total,
+        totalPages: Math.max(1, Math.ceil(result.total / query.pageSize)),
       }
+    },
+
+    async getSubmission(id: string, actor: Actor | null): Promise<SubmissionView> {
+      requireRole(actor, 'reviewer')
+      return toSubmissionView(await loadBundle(id))
     },
 
     async approve(id: string, input, actor: Actor | null): Promise<SubmissionView> {
       const caller = requireRole(actor, 'reviewer')
       const reviewer = await reviewerRow(caller)
+      const now = clock()
 
       await repository.transaction(async (tx) => {
         const bundle = await tx.getSubmissionBundle(id)
         if (bundle === null) throw notFound('no such submission')
-        if (bundle.version.status === 'APPROVED' || bundle.submission.status === 'APPROVED') {
-          throw conflict('this version is already published')
+        if (bundle.artifact.status === 'withdrawn') {
+          throw conflict('this artifact is withdrawn', { reason: 'artifact_withdrawn' })
         }
-        if (bundle.submission.status === 'REJECTED' || bundle.submission.status === 'WITHDRAWN') {
-          throw conflict('a rejected or withdrawn submission cannot be approved; a new submission is required', {
-            status: bundle.submission.status.toLowerCase(),
+        if (bundle.submission.status === 'approved' || bundle.version.status === 'approved') {
+          throw conflict('this version is already published', { reason: 'version_published' })
+        }
+        if (bundle.submission.status === 'rejected' || bundle.submission.status === 'withdrawn') {
+          throw conflict('a rejected or withdrawn submission cannot be approved; a resubmission is required', {
+            status: bundle.submission.status,
           })
         }
-        if (bundle.submission.status === 'UNDER_REVIEW' || bundle.submission.status === 'SUBMITTED') {
-          await tx.updateVersion(bundle.version.id, { status: 'APPROVED', publishedAt: new Date() })
-          await tx.updateSubmission(id, { status: 'APPROVED' })
-          await tx.createReview({
-            submissionId: id,
-            reviewerId: reviewer.id,
-            decision: 'APPROVE',
-            comment: input.comment ?? null,
+        if (bundle.submission.status !== 'submitted' && bundle.submission.status !== 'under_review') {
+          throw conflict('the submission is in a state that cannot be approved', {
+            status: bundle.submission.status,
           })
-          await tx.createAudit({
-            actorId: reviewer.id,
-            action: 'submission.approved',
-            targetType: 'submission',
-            targetId: id,
-            metadata: {
-              name: bundle.plugin?.name ?? null,
-              version: bundle.version.version,
-              sha512: bundle.submission.artifactSha,
-            },
-          })
-          return
         }
-        throw conflict('the submission is in a state that cannot be approved')
+        if (bundle.version.status !== 'pending') {
+          throw conflict('the version is in a state that cannot be approved', {
+            versionStatus: bundle.version.status,
+            reason: bundle.version.status === 'withdrawn' ? 'version_published' : undefined,
+          })
+        }
+
+        const published = await tx.updateVersion(bundle.version.id, { status: 'approved', publishedAt: now })
+        await tx.updateSubmission(id, { status: 'approved', updatedAt: now })
+        const previous = bundle.artifact.latestPublishedVersion
+        const nextLatest =
+          previous === null || (compareVersions(published.version, previous) ?? 0) > 0
+            ? published.version
+            : previous
+        await tx.updateArtifact(bundle.artifact.id, { latestPublishedVersion: nextLatest, updatedAt: now })
+        await tx.createReview({
+          submissionId: id,
+          reviewerId: reviewer.id,
+          decision: 'approve',
+          comment: input.comment === undefined || input.comment.trim() === '' ? null : input.comment.trim(),
+        })
+        await tx.createAudit({
+          actorId: reviewer.id,
+          action: 'submission.approved',
+          targetType: 'submission',
+          targetId: id,
+          metadata: {
+            artifactId: bundle.artifact.id,
+            type: bundle.artifact.type,
+            name: bundle.artifact.name,
+            version: bundle.version.version,
+            sha512: bundle.version.sha512,
+          },
+        })
       })
 
       return toSubmissionView(await loadBundle(id))
@@ -101,79 +156,168 @@ export function createReviewService(repository: MarketplaceRepository): ReviewSe
     async reject(id: string, input, actor: Actor | null): Promise<SubmissionView> {
       const caller = requireRole(actor, 'reviewer')
       const reviewer = await reviewerRow(caller)
+      const reason = input.reason.trim()
+      if (reason.length < 3) throw invalidInput('a rejection needs a reason of at least 3 characters')
+      if (reason.length > 4000) throw invalidInput('a rejection reason must be at most 4,000 characters')
+      const now = clock()
 
       await repository.transaction(async (tx) => {
         const bundle = await tx.getSubmissionBundle(id)
         if (bundle === null) throw notFound('no such submission')
-        if (bundle.version.status === 'APPROVED' || bundle.submission.status === 'APPROVED') {
-          throw conflict('a published version cannot be rejected; withdraw it instead')
+        if (bundle.submission.status === 'approved' || bundle.version.status === 'approved') {
+          throw conflict('a published version cannot be rejected; withdraw it instead', {
+            reason: 'version_published',
+          })
         }
-        if (bundle.submission.status === 'REJECTED') throw conflict('this submission was already rejected')
-        await tx.updateVersion(bundle.version.id, { status: 'REJECTED', publishedAt: null })
-        await tx.updateSubmission(id, { status: 'REJECTED' })
+        if (bundle.submission.status === 'rejected') {
+          throw conflict('this submission was already rejected; a resubmission is required', {
+            status: 'rejected',
+          })
+        }
+        if (bundle.submission.status === 'withdrawn' || bundle.version.status === 'withdrawn') {
+          throw conflict('this submission was withdrawn', { status: 'withdrawn' })
+        }
+        if (bundle.submission.status !== 'submitted' && bundle.submission.status !== 'under_review') {
+          throw conflict('the submission is in a state that cannot be rejected', {
+            status: bundle.submission.status,
+          })
+        }
+
+        await tx.updateVersion(bundle.version.id, { status: 'rejected', publishedAt: null })
+        await tx.updateSubmission(id, { status: 'rejected', updatedAt: now })
         await tx.createReview({
           submissionId: id,
           reviewerId: reviewer.id,
-          decision: 'REJECT',
-          comment: input.reason,
+          decision: 'reject',
+          comment: reason,
         })
         await tx.createAudit({
           actorId: reviewer.id,
           action: 'submission.rejected',
           targetType: 'submission',
           targetId: id,
-          metadata: { name: bundle.plugin?.name ?? null, version: bundle.version.version, reason: input.reason },
+          metadata: {
+            artifactId: bundle.artifact.id,
+            type: bundle.artifact.type,
+            name: bundle.artifact.name,
+            version: bundle.version.version,
+            reason,
+          },
         })
       })
 
       return toSubmissionView(await loadBundle(id))
     },
 
-    async withdrawPlugin(name, input, actor) {
+    async withdrawArtifact(id: string, input, actor: Actor | null): Promise<WithdrawResult> {
       const caller = requireActor(actor)
-      if (!isAdmin(caller)) throw forbidden('withdrawing a plugin requires the admin role')
+      if (!isAdmin(caller)) throw forbidden('withdrawing an artifact requires the admin role')
       const admin = await reviewerRow(caller)
+      const now = clock()
 
-      await repository.transaction(async (tx) => {
-        const plugin = await tx.getPluginByName(name)
-        if (plugin === null) throw notFound('no such plugin')
-        if (plugin.status === 'WITHDRAWN') throw conflict('this plugin is already withdrawn')
-        await tx.updatePlugin(plugin.id, { status: 'WITHDRAWN' })
+      const artifact = await repository.transaction(async (tx) => {
+        const current = await tx.getArtifactById(id)
+        if (current === null) throw notFound('no such artifact')
+        if (current.status === 'withdrawn') {
+          throw conflict('this artifact is already withdrawn', { reason: 'artifact_withdrawn' })
+        }
+        await tx.updateArtifact(current.id, { status: 'withdrawn', updatedAt: now })
         await tx.createAudit({
           actorId: admin.id,
-          action: 'plugin.withdrawn',
-          targetType: 'plugin',
-          targetId: plugin.id,
-          metadata: { name: plugin.name, ...(input.reason === undefined ? {} : { reason: input.reason }) },
+          action: 'artifact.withdrawn',
+          targetType: 'artifact',
+          targetId: current.id,
+          metadata: {
+            type: current.type,
+            name: current.name,
+            ...(input.reason === undefined || input.reason.trim() === '' ? {} : { reason: input.reason.trim() }),
+          },
         })
+        return current
       })
 
-      return { name, status: 'withdrawn' }
+      return { id: artifact.id, type: artifact.type, name: artifact.name, status: 'withdrawn' }
     },
 
-    async withdrawVersion(name, version, input, actor) {
+    async withdrawArtifactVersion(id: string, version: string, input, actor: Actor | null): Promise<WithdrawResult> {
       const caller = requireActor(actor)
       if (!isAdmin(caller)) throw forbidden('withdrawing a version requires the admin role')
       const admin = await reviewerRow(caller)
+      const now = clock()
 
-      await repository.transaction(async (tx) => {
-        const plugin = await tx.getPluginByName(name)
-        if (plugin === null) throw notFound('no such plugin')
-        const row = await tx.getVersion(plugin.id, version)
+      const result = await repository.transaction(async (tx) => {
+        const artifact = await tx.getArtifactById(id)
+        if (artifact === null) throw notFound('no such artifact')
+        const row = await tx.getVersion(artifact.id, version)
         if (row === null) throw notFound('no such version')
-        if (row.status === 'WITHDRAWN') throw conflict('this version is already withdrawn')
+        if (row.status === 'withdrawn') {
+          throw conflict('this version is already withdrawn', { reason: 'version_published' })
+        }
+        if (row.status !== 'approved') {
+          throw conflict('only a published version can be withdrawn', { status: row.status })
+        }
         // The only permitted transition on a published version is withdrawal.
-        await tx.updateVersion(row.id, { status: 'WITHDRAWN' })
+        await tx.updateVersion(row.id, { status: 'withdrawn' })
+        const remaining = await tx.listApprovedVersions(artifact.id)
+        await tx.updateArtifact(artifact.id, {
+          latestPublishedVersion: remaining[0]?.version ?? null,
+          updatedAt: now,
+        })
         await tx.createAudit({
           actorId: admin.id,
           action: 'version.withdrawn',
           targetType: 'version',
           targetId: row.id,
-          metadata: { name: plugin.name, version, ...(input.reason === undefined ? {} : { reason: input.reason }) },
+          metadata: {
+            artifactId: artifact.id,
+            type: artifact.type,
+            name: artifact.name,
+            version: row.version,
+            ...(input.reason === undefined || input.reason.trim() === '' ? {} : { reason: input.reason.trim() }),
+          },
+        })
+        return { artifact, version: row.version }
+      })
+
+      return {
+        id: result.artifact.id,
+        type: result.artifact.type,
+        name: result.artifact.name,
+        version: result.version,
+        status: 'withdrawn',
+      }
+    },
+
+    async releaseReservation(type: ArtifactType, name: string, actor: Actor | null): Promise<ReleaseResult> {
+      const caller = requireActor(actor)
+      if (!isAdmin(caller)) throw forbidden('releasing a name reservation requires the admin role')
+      const admin = await reviewerRow(caller)
+
+      await repository.transaction(async (tx) => {
+        const artifact = await tx.getArtifactByTypeName(type, name)
+        if (artifact === null) throw notFound('no such artifact name reservation')
+        const versions = await tx.listVersions(artifact.id)
+        const everPublished =
+          artifact.latestPublishedVersion !== null ||
+          versions.some(
+            (row) => row.status === 'approved' || (row.status === 'withdrawn' && row.publishedAt !== null),
+          )
+        if (everPublished) {
+          throw conflict('a published artifact identity cannot be released; withdraw it instead', {
+            reason: 'version_published',
+          })
+        }
+        await tx.deleteArtifact(artifact.id)
+        await tx.createAudit({
+          actorId: admin.id,
+          action: 'reservation.released',
+          targetType: 'artifact',
+          targetId: artifact.id,
+          metadata: { type, name },
         })
       })
 
-      return { name, version, status: 'withdrawn' }
+      return { type, name, status: 'released' }
     },
   }
 }
