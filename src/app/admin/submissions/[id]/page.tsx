@@ -120,36 +120,44 @@ export default async function AdminSubmissionDetailPage({
       {artifactRecord === null ? null : (
         <div className="panel">
           <div className="panel__title">Administrative actions</div>
-          {artifactRecord.status === 'active' ? (
-            <form action={withdrawArtifactAction} className="toolbar" style={{ marginBottom: 8 }}>
-              <input type="hidden" name="id" value={artifactRecord.id} />
-              <input type="hidden" name="submission" value={submission.id} />
-              <input name="reason" placeholder="Withdrawal reason (optional)" maxLength={4000} />
-              <button type="submit" className="danger">
-                Withdraw artifact
-              </button>
-            </form>
+          {artifactRecord.status === 'withdrawn' ? (
+            <p className="muted" style={{ marginBottom: 0 }}>
+              Artifact is withdrawn.
+            </p>
           ) : (
-            <p className="muted">Artifact is withdrawn.</p>
-          )}
-          {submission.publishedAt === null && submission.status !== 'approved' ? (
-            <form action={releaseReservationAction} className="toolbar" style={{ marginBottom: 0 }}>
-              <input type="hidden" name="type" value={artifactRecord.type} />
-              <input type="hidden" name="name" value={artifactRecord.name} />
-              <input type="hidden" name="submission" value={submission.id} />
-              <button type="submit">Release name reservation</button>
-              <span className="muted">Only possible while no version was ever published.</span>
-            </form>
-          ) : (
-            <form action={withdrawVersionAction} className="toolbar" style={{ marginBottom: 0 }}>
-              <input type="hidden" name="id" value={artifactRecord.id} />
-              <input type="hidden" name="version" value={submission.version} />
-              <input type="hidden" name="submission" value={submission.id} />
-              <input name="reason" placeholder="Withdrawal reason (optional)" maxLength={4000} />
-              <button type="submit" className="danger">
-                Withdraw version {submission.version}
-              </button>
-            </form>
+            <>
+              <form action={withdrawArtifactAction} className="toolbar" style={{ marginBottom: 8 }}>
+                <input type="hidden" name="id" value={artifactRecord.id} />
+                <input type="hidden" name="submission" value={submission.id} />
+                <input name="reason" placeholder="Withdrawal reason (optional)" maxLength={4000} />
+                <button type="submit" className="danger">
+                  Withdraw artifact
+                </button>
+              </form>
+              {submission.status === 'withdrawn' ? (
+                <p className="muted" style={{ marginBottom: 0 }}>
+                  Version {submission.version} is withdrawn.
+                </p>
+              ) : submission.publishedAt === null && submission.status !== 'approved' ? (
+                <form action={releaseReservationAction} className="toolbar" style={{ marginBottom: 0 }}>
+                  <input type="hidden" name="type" value={artifactRecord.type} />
+                  <input type="hidden" name="name" value={artifactRecord.name} />
+                  <input type="hidden" name="submission" value={submission.id} />
+                  <button type="submit">Release name reservation</button>
+                  <span className="muted">Only possible while no version was ever published.</span>
+                </form>
+              ) : (
+                <form action={withdrawVersionAction} className="toolbar" style={{ marginBottom: 0 }}>
+                  <input type="hidden" name="id" value={artifactRecord.id} />
+                  <input type="hidden" name="version" value={submission.version} />
+                  <input type="hidden" name="submission" value={submission.id} />
+                  <input name="reason" placeholder="Withdrawal reason (optional)" maxLength={4000} />
+                  <button type="submit" className="danger">
+                    Withdraw version {submission.version}
+                  </button>
+                </form>
+              )}
+            </>
           )}
         </div>
       )}

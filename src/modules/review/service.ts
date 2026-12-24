@@ -66,6 +66,23 @@ export function createReviewService(options: ReviewServiceOptions): ReviewServic
   const reviewerRow = async (actor: Actor) =>
     repository.upsertUser({ externalId: actor.externalId, displayName: actor.displayName })
 
+  const markWithdrawn = async (
+    tx: MarketplaceRepository,
+    submission: { id: string; status: string },
+    reviewerId: string,
+    reason: string | null,
+    now: Date,
+  ): Promise<void> => {
+    if (submission.status === 'withdrawn') return
+    await tx.updateSubmission(submission.id, { status: 'withdrawn', updatedAt: now })
+    await tx.createReview({
+      submissionId: submission.id,
+      reviewerId,
+      decision: 'withdraw',
+      comment: reason,
+    })
+  }
+
   return {
     async queue(query: SubmissionListQuery, actor: Actor | null): Promise<SubmissionListResult> {
       requireRole(actor, 'reviewer')
@@ -214,6 +231,7 @@ export function createReviewService(options: ReviewServiceOptions): ReviewServic
       if (!isAdmin(caller)) throw forbidden('withdrawing an artifact requires the admin role')
       const admin = await reviewerRow(caller)
       const now = clock()
+      const reason = input.reason === undefined || input.reason.trim() === '' ? null : input.reason.trim()
 
       const artifact = await repository.transaction(async (tx) => {
         const current = await tx.getArtifactById(id)
@@ -222,6 +240,12 @@ export function createReviewService(options: ReviewServiceOptions): ReviewServic
           throw conflict('this artifact is already withdrawn', { reason: 'artifact_withdrawn' })
         }
         await tx.updateArtifact(current.id, { status: 'withdrawn', updatedAt: now })
+        const submissions = await tx.listSubmissionsByArtifact(current.id)
+        for (const submission of submissions) {
+          if (submission.status !== 'withdrawn') {
+            await markWithdrawn(tx, submission, admin.id, reason, now)
+          }
+        }
         await tx.createAudit({
           actorId: admin.id,
           action: 'artifact.withdrawn',
@@ -230,7 +254,7 @@ export function createReviewService(options: ReviewServiceOptions): ReviewServic
           metadata: {
             type: current.type,
             name: current.name,
-            ...(input.reason === undefined || input.reason.trim() === '' ? {} : { reason: input.reason.trim() }),
+            ...(reason === null ? {} : { reason }),
           },
         })
         return current
@@ -244,6 +268,7 @@ export function createReviewService(options: ReviewServiceOptions): ReviewServic
       if (!isAdmin(caller)) throw forbidden('withdrawing a version requires the admin role')
       const admin = await reviewerRow(caller)
       const now = clock()
+      const reason = input.reason === undefined || input.reason.trim() === '' ? null : input.reason.trim()
 
       const result = await repository.transaction(async (tx) => {
         const artifact = await tx.getArtifactById(id)
@@ -259,8 +284,15 @@ export function createReviewService(options: ReviewServiceOptions): ReviewServic
         // The only permitted transition on a published version is withdrawal.
         await tx.updateVersion(row.id, { status: 'withdrawn' })
         const remaining = await tx.listApprovedVersions(artifact.id)
+        const submissions = await tx.listSubmissionsByArtifact(artifact.id)
+        for (const submission of submissions) {
+          if (submission.versionId === row.id || remaining.length === 0) {
+            await markWithdrawn(tx, submission, admin.id, reason, now)
+          }
+        }
         await tx.updateArtifact(artifact.id, {
           latestPublishedVersion: remaining[0]?.version ?? null,
+          ...(remaining.length === 0 ? { status: 'withdrawn' as const } : {}),
           updatedAt: now,
         })
         await tx.createAudit({
@@ -273,7 +305,7 @@ export function createReviewService(options: ReviewServiceOptions): ReviewServic
             type: artifact.type,
             name: artifact.name,
             version: row.version,
-            ...(input.reason === undefined || input.reason.trim() === '' ? {} : { reason: input.reason.trim() }),
+            ...(reason === null ? {} : { reason }),
           },
         })
         return { artifact, version: row.version }

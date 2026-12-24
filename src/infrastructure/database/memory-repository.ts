@@ -10,6 +10,7 @@
 import { conflict } from '@/lib/errors'
 import { compareVersions, maxVersion } from '@/lib/semver'
 import { CATEGORY_SEED } from '@/modules/categories/seed'
+import { effectiveSubmissionStatus } from '@/modules/types'
 import type {
   ArtifactRecord,
   ArtifactSummaryRecord,
@@ -445,7 +446,7 @@ export function createMemoryRepository(): MemoryRepository {
       const bundles = state.submissions
         .map(bundleOf)
         .filter((bundle): bundle is SubmissionBundle => bundle !== null)
-        .filter((bundle) => filter.status === undefined || bundle.submission.status === filter.status)
+        .filter((bundle) => filter.status === undefined || effectiveSubmissionStatus(bundle) === filter.status)
         .filter((bundle) => filter.submitterId === undefined || bundle.submission.submitterId === filter.submitterId)
         .filter((bundle) => filter.type === undefined || bundle.artifact.type === filter.type)
         .filter((bundle) => {
@@ -463,6 +464,17 @@ export function createMemoryRepository(): MemoryRepository {
         )
       const page = bundles.slice(filter.skip, filter.skip + filter.take)
       return { items: page, total: bundles.length }
+    },
+
+    async listSubmissionsByArtifact(artifactId) {
+      return state.submissions
+        .filter((submission) => {
+          if (submission.artifactId === artifactId) return true
+          const version = state.versions.find((candidate) => candidate.id === submission.versionId)
+          return version?.artifactId === artifactId
+        })
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))
+        .map(clone)
     },
 
     async updateSubmission(id, patch: SubmissionPatch) {

@@ -152,7 +152,24 @@ describe('withdrawal and reservation release', () => {
     expect(artifact?.status).toBe('withdrawn')
     expect(await h.repository.getVersion(published.artifactId, '1.0.0')).not.toBeNull()
     const bundle = await h.repository.getSubmissionBundle(published.submissionId)
-    expect(bundle?.submission.status).toBe('approved')
+    expect(bundle?.submission.status).toBe('withdrawn')
+    expect(bundle?.reviews.map((review) => review.decision)).toContain('withdraw')
+
+    // The admin queue's withdrawn filter lists the withdrawn submission.
+    const queue = await h.services.review.queue({ page: 1, pageSize: 20, status: 'withdrawn' }, admin())
+    expect(queue.items.map((item) => item.id)).toContain(published.submissionId)
+    expect(queue.items[0]?.status).toBe('withdrawn')
+
+    // A withdrawn submission cannot be resubmitted, even after a rejection.
+    await expectCode(
+      h.services.artifacts.resubmitRejectedSubmission(
+        published.submissionId,
+        { uploadId: (await h.upload(pluginZip({ name: 'withdraw-me', version: '1.0.0' }), { actor: 'alice' })).id },
+        alice,
+      ),
+      'conflict',
+      { reason: 'artifact_withdrawn' },
+    )
 
     await expectCode(h.services.catalog.getArtifact(published.artifactId), 'not_found')
     await expectCode(h.services.review.withdrawArtifact(published.artifactId, {}, admin()), 'conflict', {
@@ -182,14 +199,37 @@ describe('withdrawal and reservation release', () => {
     expect(artifact?.latestPublishedVersion).toBe('1.0.0')
     const detail = await h.services.catalog.getArtifact(published.artifactId)
     expect(detail.versions.map((version) => version.version)).toEqual(['1.0.0'])
+    // The withdrawn version's submission is marked withdrawn and listed by the queue filter.
+    const versionRow = await h.repository.getVersion(published.artifactId, '1.1.0')
+    const withdrawnSubmission = await h.repository.getSubmissionBundle(
+      (await h.repository.listSubmissionsByArtifact(published.artifactId)).find(
+        (submission) => submission.versionId === versionRow?.id,
+      )!.id,
+    )
+    expect(withdrawnSubmission?.submission.status).toBe('withdrawn')
+    const withdrawnQueue = await h.services.review.queue({ page: 1, pageSize: 20, status: 'withdrawn' }, admin())
+    expect(withdrawnQueue.items.some((item) => item.version === '1.1.0')).toBe(true)
 
     await expectCode(
       h.services.review.withdrawArtifactVersion(published.artifactId, '9.9.9', {}, admin()),
       'not_found',
     )
-    // Withdrawing the last published version hides the artifact from the catalog.
+    // Withdrawing the last published version hides the artifact from the catalog
+    // and withdraws the artifact itself so no new version can be submitted.
     await h.services.review.withdrawArtifactVersion(published.artifactId, '1.0.0', {}, admin())
     await expectCode(h.services.catalog.getArtifact(published.artifactId), 'not_found')
+    const withdrawnArtifact = await h.repository.getArtifactById(published.artifactId)
+    expect(withdrawnArtifact?.status).toBe('withdrawn')
+    const nextUpload = await h.upload(pluginZip({ name: 'multi-plugin', version: '2.0.0' }), { actor: 'alice' })
+    await expectCode(
+      h.services.artifacts.submitArtifactVersion(
+        published.artifactId,
+        { uploadId: nextUpload.id, version: '2.0.0', compatibility: {} },
+        alice,
+      ),
+      'conflict',
+      { reason: 'artifact_withdrawn' },
+    )
     // Re-withdrawing the same version conflicts.
     await expectCode(
       h.services.review.withdrawArtifactVersion(published.artifactId, '1.0.0', {}, admin()),

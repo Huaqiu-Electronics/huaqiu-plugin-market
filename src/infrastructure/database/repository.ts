@@ -221,6 +221,8 @@ export interface MarketplaceRepository {
   getSubmission(id: string): Promise<SubmissionRecord | null>
   getSubmissionBundle(id: string): Promise<SubmissionBundle | null>
   listSubmissions(filter: SubmissionListFilter): Promise<SubmissionListPage>
+  /** Every submission whose version belongs to the artifact, oldest first. */
+  listSubmissionsByArtifact(artifactId: string): Promise<readonly SubmissionRecord[]>
   updateSubmission(id: string, patch: SubmissionPatch): Promise<SubmissionRecord>
 
   // ── reviews and audit ──────────────────────────────────────────────────

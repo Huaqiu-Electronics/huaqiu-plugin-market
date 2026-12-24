@@ -663,17 +663,36 @@ export function createPrismaRepository(client: Db = new PrismaClient()): Marketp
 
     async listSubmissions(filter: SubmissionListFilter): Promise<SubmissionListPage> {
       const where: Prisma.SubmissionWhereInput = {}
-      if (filter.status !== undefined) where.status = toDbSubmissionStatus(filter.status)
-      if (filter.submitterId !== undefined) where.submitterId = filter.submitterId
-      if (filter.type !== undefined) where.artifact = { type: toDbType(filter.type) }
+      const AND: Prisma.SubmissionWhereInput[] = []
+      if (filter.status === 'withdrawn') {
+        AND.push({
+          OR: [
+            { status: 'WITHDRAWN' },
+            { artifact: { status: 'WITHDRAWN' } },
+            { version: { status: 'WITHDRAWN' } },
+          ],
+        })
+      } else if (filter.status !== undefined) {
+        AND.push(
+          { status: toDbSubmissionStatus(filter.status) },
+          { NOT: { status: 'WITHDRAWN' } },
+          { NOT: { artifact: { status: 'WITHDRAWN' } } },
+          { NOT: { version: { status: 'WITHDRAWN' } } },
+        )
+      }
+      if (filter.submitterId !== undefined) AND.push({ submitterId: filter.submitterId })
+      if (filter.type !== undefined) AND.push({ artifact: { type: toDbType(filter.type) } })
       const query = filter.q?.trim()
       if (query !== undefined && query !== '') {
-        where.OR = [
-          { artifact: { name: { contains: query, mode: 'insensitive' } } },
-          { artifact: { displayName: { contains: query, mode: 'insensitive' } } },
-          { submitter: { displayName: { contains: query, mode: 'insensitive' } } },
-        ]
+        AND.push({
+          OR: [
+            { artifact: { name: { contains: query, mode: 'insensitive' } } },
+            { artifact: { displayName: { contains: query, mode: 'insensitive' } } },
+            { submitter: { displayName: { contains: query, mode: 'insensitive' } } },
+          ],
+        })
       }
+      if (AND.length > 0) where.AND = AND
       const [rows, total] = await Promise.all([
         db.submission.findMany({
           where,
@@ -702,6 +721,14 @@ export function createPrismaRepository(client: Db = new PrismaClient()): Marketp
         })
       }
       return { items, total }
+    },
+
+    async listSubmissionsByArtifact(artifactId: string): Promise<readonly SubmissionRecord[]> {
+      const rows = await db.submission.findMany({
+        where: { OR: [{ artifactId }, { version: { artifactId } }] },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      })
+      return rows.map(toSubmission)
     },
 
     async updateSubmission(id, patch: SubmissionPatch) {

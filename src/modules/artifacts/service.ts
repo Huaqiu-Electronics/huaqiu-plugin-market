@@ -49,6 +49,7 @@ import type {
   SubmissionRecord,
   UserRecord,
 } from '../types'
+import { effectiveSubmissionStatus } from '../types'
 
 export interface ArtifactService {
   createArtifactSubmission(input: CreateArtifactSubmissionInput, actor: Actor | null): Promise<SubmissionView>
@@ -73,13 +74,14 @@ export interface ArtifactServiceOptions {
 /** Map a persisted submission bundle onto the wire view (PRD §8.6). */
 export function toSubmissionView(bundle: SubmissionBundle): SubmissionView {
   const { submission, version, artifact, reviews } = bundle
+  const status = effectiveSubmissionStatus(bundle)
   const metadata = submission.metadata
   const rejection =
-    submission.status === 'rejected' ? [...reviews].reverse().find((review) => review.decision === 'reject') : undefined
+    status === 'rejected' ? [...reviews].reverse().find((review) => review.decision === 'reject') : undefined
   return {
     id: submission.id,
     uploadId: submission.uploadId,
-    status: submission.status,
+    status,
     type: artifact.type,
     name: artifact.name,
     version: version.version,
@@ -466,12 +468,6 @@ export function createArtifactService(options: ArtifactServiceOptions): Artifact
       if (bundle.submission.submitterId !== user.id && !isAdmin(caller)) {
         throw forbidden('only the submitter may resubmit this artifact')
       }
-      if (bundle.submission.status !== 'rejected') {
-        throw conflict('only a rejected submission may be resubmitted', {
-          reason: 'submission_not_rejected',
-          status: bundle.submission.status,
-        })
-      }
       if (bundle.artifact.status === 'withdrawn') {
         throw conflict('this artifact is withdrawn', { reason: 'artifact_withdrawn' })
       }
@@ -480,6 +476,17 @@ export function createArtifactService(options: ArtifactServiceOptions): Artifact
           reason: 'version_published',
           version: bundle.version.version,
         })
+      }
+      if (bundle.submission.status !== 'rejected') {
+        throw conflict(
+          bundle.submission.status === 'withdrawn'
+            ? 'a withdrawn submission cannot be resubmitted'
+            : 'only a rejected submission may be resubmitted',
+          {
+            reason: 'submission_not_rejected',
+            status: effectiveSubmissionStatus(bundle),
+          },
+        )
       }
 
       const { upload, bytes } = await loadUploadBytes(input.uploadId, user)
@@ -513,14 +520,25 @@ export function createArtifactService(options: ArtifactServiceOptions): Artifact
       await repository.transaction(async (tx) => {
         const fresh = await tx.getSubmissionBundle(id)
         if (fresh === null) throw notFound('no such submission')
-        if (fresh.submission.status !== 'rejected') {
-          throw conflict('only a rejected submission may be resubmitted', {
-            reason: 'submission_not_rejected',
-            status: fresh.submission.status,
-          })
-        }
         if (fresh.artifact.status === 'withdrawn') {
           throw conflict('this artifact is withdrawn', { reason: 'artifact_withdrawn' })
+        }
+        if (fresh.version.status === 'approved' || fresh.version.status === 'withdrawn') {
+          throw conflict('a published version is immutable; publish a new version instead', {
+            reason: 'version_published',
+            version: fresh.version.version,
+          })
+        }
+        if (fresh.submission.status !== 'rejected') {
+          throw conflict(
+            fresh.submission.status === 'withdrawn'
+              ? 'a withdrawn submission cannot be resubmitted'
+              : 'only a rejected submission may be resubmitted',
+            {
+              reason: 'submission_not_rejected',
+              status: effectiveSubmissionStatus(fresh),
+            },
+          )
         }
         await tx.updateVersion(fresh.version.id, {
           status: 'pending',

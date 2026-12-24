@@ -142,6 +142,22 @@ export interface SubmissionBundle {
   readonly reviews: readonly ReviewRecord[]
 }
 
+/**
+ * A submission whose artifact or version was withdrawn is withdrawn even when
+ * the row still carries its pre-withdrawal status (older snapshots predate the
+ * status transition performed by the review service).
+ */
+export function effectiveSubmissionStatus(bundle: SubmissionBundle): SubmissionStatus {
+  if (
+    bundle.submission.status === 'withdrawn' ||
+    bundle.artifact.status === 'withdrawn' ||
+    bundle.version.status === 'withdrawn'
+  ) {
+    return 'withdrawn'
+  }
+  return bundle.submission.status
+}
+
 /** An artifact plus the facts a catalog card needs. */
 export interface ArtifactSummaryRecord {
   readonly artifact: ArtifactRecord
