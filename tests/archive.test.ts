@@ -162,6 +162,32 @@ describe('skill verification', () => {
     expect(() => verify(skillZip({ name: 'pcb-review', version: '1.0.0', skillMd: badBoolean }))).toThrow(/must be a boolean/)
   })
 
+  it('accepts flow JSON metadata (tencent-docs style), arrays and ignores non-object metadata', () => {
+    const tencentSkillMd = [
+      '---',
+      'name: tencent-docs',
+      'description: 腾讯文档在线云文档平台',
+      'homepage: https://docs.qq.com/home',
+      'version: 1.0.42',
+      'author: tencent-docs',
+      'tags: [docs, cloud]',
+      'disable-model-invocation: no',
+      'metadata: {"openclaw":{"primaryEnv":"TENCENT_DOCS_TOKEN","category":"tencent"}}',
+      '---',
+      '',
+      '# 腾讯文档',
+      '',
+    ].join('\n')
+    const parsed = verify(skillZip({ name: 'tencent-docs', version: '1.0.42', skillMd: tencentSkillMd }))
+    expect(parsed.type).toBe('skill')
+    expect(parsed.manifest.metadata).toEqual({ openclaw: { primaryEnv: 'TENCENT_DOCS_TOKEN', category: 'tencent' } })
+    expect(parsed.manifest['disable-model-invocation']).toBe(false)
+
+    const nonObjectMeta = ['---', 'name: plain-meta', 'description: test', 'metadata: "not-an-object"', '---', ''].join('\n')
+    const ignored = verify(skillZip({ name: 'plain-meta', version: '0.1.0', skillMd: nonObjectMeta }))
+    expect(ignored.manifest.metadata).toBeUndefined()
+  })
+
   it('refuses a skill claim with another identity', () => {
     const bytes = skillZip({ name: 'pcb-review', version: '1.0.0' })
     expect(() => verify(bytes, { type: 'skill', name: 'other-skill', version: '1.0.0' })).toThrow(/name does not match/)

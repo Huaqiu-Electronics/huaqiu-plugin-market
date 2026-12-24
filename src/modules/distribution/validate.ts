@@ -10,6 +10,7 @@
  * identity/version claim is re-read from its entries.
  */
 import { createHash, timingSafeEqual } from 'node:crypto'
+import { parse as parseYaml } from 'yaml'
 import {
   PACKAGE_NAME_PATTERN,
   SKILL_NAME_PATTERN,
@@ -220,73 +221,55 @@ function verifyPlugin(bytes: Buffer, entries: readonly ZipEntry[], root: string,
   }
 }
 
-/** Parse the small YAML frontmatter subset DSH skill files use. */
+/** Parse YAML frontmatter using DSH's `yaml` parser rules. */
 export function parseSkillFrontmatter(text: string): Record<string, unknown> | null {
   const normalized = text.replace(/^\uFEFF/, '')
-  const lines = normalized.split(/\r?\n/)
-  if (lines[0]?.trim() !== '---') return null
+  const firstLineEnd = normalized.indexOf('\n')
+  if (firstLineEnd < 0) return null
+  const firstLine = normalized.slice(0, firstLineEnd).replace(/\r$/, '')
+  if (firstLine !== '---') return null
+  const start = firstLineEnd + 1
+  let lineStart = start
   let end = -1
-  for (let index = 1; index < lines.length; index += 1) {
-    if (lines[index]?.trim() === '---') {
-      end = index
+  while (lineStart <= normalized.length) {
+    const nextNewline = normalized.indexOf('\n', lineStart)
+    const lineEnd = nextNewline < 0 ? normalized.length : nextNewline
+    const line = normalized.slice(lineStart, lineEnd).replace(/\r$/, '')
+    if (line === '---') {
+      end = lineStart
       break
     }
+    if (nextNewline < 0) return null
+    lineStart = nextNewline + 1
   }
   if (end === -1) return null
 
-  const result: Record<string, unknown> = {}
-  const body = lines.slice(1, end)
-  let index = 0
-  while (index < body.length) {
-    const line = body[index]!
-    if (line.trim() === '' || line.trimStart().startsWith('#')) {
-      index += 1
-      continue
-    }
-    const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line)
-    if (match === null) return null
-    const key = match[1]!
-    const rest = match[2]!.trim()
-    index += 1
-    if (rest === '|' || rest === '>' || rest === '|-' || rest === '>-') {
-      const fold = rest.startsWith('>')
-      const collected: string[] = []
-      while (index < body.length && (/^\s+/.test(body[index]!) || body[index]!.trim() === '')) {
-        collected.push(body[index]!.replace(/^\s+/, ''))
-        index += 1
-      }
-      result[key] = fold ? collected.join(' ').trim() : collected.join('\n').trim()
-      continue
-    }
-    if (rest === '') {
-      // A nested mapping (e.g. `metadata:`) until the next top-level key.
-      const nested: Record<string, unknown> = {}
-      let any = false
-      while (index < body.length && /^\s+/.test(body[index]!) && body[index]!.trim() !== '') {
-        const inner = /^\s+([A-Za-z0-9_-]+):\s*(.*)$/.exec(body[index]!)
-        if (inner === null) return null
-        nested[inner[1]!] = scalar(inner[2]!.trim())
-        any = true
-        index += 1
-      }
-      result[key] = any ? nested : null
-      continue
-    }
-    result[key] = scalar(rest)
+  try {
+    const parsed: unknown = parseYaml(normalized.slice(start, end))
+    if (!isRecord(parsed)) return null
+    return parsed
+  } catch {
+    return null
   }
-  return result
 }
 
-function scalar(value: string): unknown {
-  if (value === 'true') return true
-  if (value === 'false') return false
-  if (value === 'null' || value === '~') return null
-  if (/^-?\d+(?:\.\d+)?$/.test(value)) return Number(value)
-  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-    const inner = value.slice(1, -1)
-    return value.startsWith('"') ? inner.replace(/\\(["\\])/g, '$1') : inner.replace(/''/g, "'")
+function normalizeFrontmatterBoolean(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value
+  if (value === 1 || value === '1') return true
+  if (value === 0 || value === '0') return false
+  if (typeof value === 'string') {
+    switch (value.toLowerCase()) {
+      case 'true':
+      case 'yes':
+      case 'on':
+        return true
+      case 'false':
+      case 'no':
+      case 'off':
+        return false
+    }
   }
-  return value
+  return undefined
 }
 
 function verifySkill(bytes: Buffer, entries: readonly ZipEntry[], root: string, market: MarketMetadata): Record<string, unknown> {
@@ -349,19 +332,26 @@ function verifySkill(bytes: Buffer, entries: readonly ZipEntry[], root: string, 
   if (typeof description !== 'string' || description.trim() === '') {
     throw unsupportedArtifact('SKILL.md frontmatter has no description')
   }
+  const normalizedFrontmatter: Record<string, unknown> = { ...frontmatter }
   for (const flag of ['disable-model-invocation', 'user-invocable'] as const) {
-    if (frontmatter[flag] !== undefined && typeof frontmatter[flag] !== 'boolean') {
-      throw unsupportedArtifact(`SKILL.md frontmatter field ${flag} must be a boolean`, { field: flag })
+    if (Object.hasOwn(normalizedFrontmatter, flag) && normalizedFrontmatter[flag] !== undefined) {
+      const parsedFlag = normalizeFrontmatterBoolean(normalizedFrontmatter[flag])
+      if (parsedFlag === undefined) {
+        throw unsupportedArtifact(`SKILL.md frontmatter field ${flag} must be a boolean`, { field: flag })
+      }
+      normalizedFrontmatter[flag] = parsedFlag
     }
   }
-  if (frontmatter.whenToUse !== undefined && typeof frontmatter.whenToUse !== 'string') {
-    throw unsupportedArtifact('SKILL.md frontmatter field whenToUse must be a string')
+  if (normalizedFrontmatter.whenToUse !== undefined && typeof normalizedFrontmatter.whenToUse !== 'string') {
+    delete normalizedFrontmatter.whenToUse
   }
-  if (frontmatter.metadata !== undefined && frontmatter.metadata !== null && !isRecord(frontmatter.metadata)) {
-    throw unsupportedArtifact('SKILL.md frontmatter field metadata must be a mapping')
+  // Match DSH's skill-filesystem: ignore invalid or non-object metadata instead
+  // of rejecting the skill (valid flow JSON/YAML objects remain intact).
+  if (normalizedFrontmatter.metadata !== undefined && !isRecord(normalizedFrontmatter.metadata)) {
+    delete normalizedFrontmatter.metadata
   }
 
-  return { ...frontmatter, directory }
+  return { ...normalizedFrontmatter, directory }
 }
 
 export interface VerifyArtifactInput {

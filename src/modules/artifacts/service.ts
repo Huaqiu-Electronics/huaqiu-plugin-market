@@ -633,6 +633,7 @@ export function createArtifactService(options: ArtifactServiceOptions): Artifact
       const user = await userOf(caller)
       const result = await repository.listSubmissions({
         ...(query.status === undefined ? {} : { status: query.status }),
+        ...(query.type === undefined ? {} : { type: query.type }),
         ...(query.q === undefined || query.q.trim() === '' ? {} : { q: query.q.trim() }),
         submitterId: user.id,
         skip: (query.page - 1) * query.pageSize,
